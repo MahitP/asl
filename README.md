@@ -1,0 +1,180 @@
+<h1 align="center">👋 Sign Translate</h1>
+
+<p align="center">
+  <i>
+    Revolutionizing Sign Language Communication with Cutting-Edge Real-Time Translation Models.
+    <br>
+    Enjoy seamless Sign Language Translation on desktop and mobile.
+  </i>
+</p>
+
+<p align="center">
+  <a href="https://rylo.com/sign/translate/"><strong>Rylo Translate</strong></a>
+  <br>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sign/.github/blob/main/CONTRIBUTING.md">Contribution Guidelines</a>
+  ·
+  <a href="https://github.com/sign/translate/issues">Submit an Issue</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sign/translate/actions/workflows/client.yml">
+    <img src="https://github.com/sign/translate/actions/workflows/client.yml/badge.svg" alt="Client Build Test Status Badge" />
+  </a>
+<a href="https://coveralls.io/github/sign/translate?branch=master">
+    <img src="https://coveralls.io/repos/github/sign/translate/badge.svg?branch=master" alt="Coverage Status Badge" />
+  </a>
+  <a href="https://github.com/sign/translate/blob/master/LICENSE.md">
+    <img src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" alt="License: CC BY-NC-SA 4.0 Badge" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sign/translate/stargazers" target="_blank">
+    <img src="https://img.shields.io/github/stars/sign/translate" alt="GitHub Stars for sign/translate" />
+  </a>
+  <a href="https://github.com/sign/translate/network/members" target="_blank">
+    <img src="https://img.shields.io/github/forks/sign/translate" alt="GitHub Forks for sign/translate" />
+  </a>
+  <a href="https://github.com/sign/translate/stargazers" target="_blank">
+    <img src="https://img.shields.io/github/contributors/sign/translate" alt="GitHub Contributors for sign/translate" />
+  </a>
+  <a href="https://github.com/sign/translate/issues" target="_blank">
+    <img src="https://img.shields.io/github/issues/sign/translate" alt="GitHub Issues for sign/translate" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://rylo.com/sign/translate" target="_blank">
+    <img src="src/assets/promotional/about/hero.webp" alt="Sign Language Translation Demo Image" />
+  </a>
+</p>
+
+<hr>
+
+## ASL-to-English ML Backend (`ml_backend/`)
+
+This repository extends **Sign Translate** with a local PyTorch + MediaPipe **Signed-to-Spoken ASL Recognition & Sentence Translation** engine (`ml_backend/`):
+
+- **Phase 1 — Fingerspelling (`TemporalLetterNet`):** 28 classes (`A–Z` including dynamic `J` & `Z`, plus `SPACE` and `DELETE`) with **99.04%** unseen-signer accuracy (`ml_backend/checkpoints/letter_net_best.pt`).
+- **Phase 2 — Word-Level ASL (`SignGCNTransformer`):** 67-node 3-subset CTR-GCN + Pre-Norm Transformer trained on **WLASL-300** (**63.9%** Val Top-1 / **84.3%** Val Top-5 across 300 words, `ml_backend/checkpoints/word_gcn_best.pt`) and **WLASL-100** (**75.0%** Test Top-1 / **91.0%** Test Top-5, `ml_backend/checkpoints/word_gcn_wlasl100.pt`).
+- **Gloss-to-English Translation:** Motion-hysteresis `SignSpotter` + `GlossBuffer` + local Ollama LLM (`qwen2.5:3b-instruct`) with anti-hallucination validation and deterministic fallback normalization.
+- **Attribution:** See [`ml_backend/ATTRIBUTION.md`](ml_backend/ATTRIBUTION.md) and [`LICENSE.md`](LICENSE.md).
+
+### Quick Start (UI + ASL ML Engine)
+
+```bash
+# 1. Install frontend dependencies
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.https://github.com/.insteadOf" \
+GIT_CONFIG_VALUE_0="ssh://git@github.com/" \
+npm install
+
+# 2. Create Python 3.11 venv & install ML backend dependencies
+python3.11 -m venv ml_backend/.venv
+ml_backend/.venv/bin/pip install -r ml_backend/requirements.txt
+
+# 3. (Optional) Enable local LLM gloss-to-English sentence polishing
+ollama pull qwen2.5:3b-instruct
+
+# 4. Launch both the FastAPI/WebSocket ML server (:8910) and Angular UI (:4200)
+./run-all.sh
+```
+
+<hr>
+
+## Key Features
+
+### [Sign Language Production](https://github.com/sign/translate/wiki/Spoken-to-Signed)
+
+```
+┌─────────────────────┐
+│Spoken Language Audio│                                                              ┌─────────┐
+└─────────┬───────────┘                                                  ┌──────────►│Human GAN│
+          │                                                              │           └─────────┘
+          ▼                                                              │
+┌────────────────────┐     ┌───────────────┐     ┌───────────┐    ┌──────┴──────┐    ┌───────────────┐
+│Spoken Language Text├────►│Normalized Text├────►│SignWriting├───►│Pose Sequence├───►│Skeleton Viewer│
+└─────────┬──────────┘     └───────────────┘     └───────────┘    └──────┬──────┘    └───────────────┘
+          │                        ▲                   ▲                 │
+          ▼                        │                   │                 │           ┌─────────┐
+┌───────────────────────┐          │                   │                 └──────────►│3D Avatar│
+│Language Identification├──────────┘───────────────────┘                             └─────────┘
+└───────────────────────┘
+```
+
+### [Sign Language Translation](https://github.com/sign/translate/wiki/Signed-to-Spoken)
+
+```
+┌──────────────────────────┐                                ┌────────────────────┐
+│Upload Sign Language Video│                      ┌────────►│Spoken Language Text│
+└──────────┬───────────────┘                      │         └──────────┬─────────┘
+           │                                      │                    │
+           │          ┌────────────┐       ┌──────┴────┐               │
+           ├─────────►│Segmentation├──────►│SignWriting│               │
+           │          └────────────┘       └───────────┘               │
+           │                                                           ▼
+┌──────────┴────────────────┐                               ┌─────────────────────┐
+│Camera Sign Language Video │                               │Spoken Language Audio│
+└───────────────────────────┘                               └─────────────────────┘
+```
+
+### Want to Help?
+
+Join us on the journey to revolutionize sign language communication.
+Follow our progress on the [Project Board][project-board],
+shape the project's future,
+and delve deeper into our vision and plans in the [Wiki][wiki].
+
+Wish to report a bug, contribute some code, or enhance documentation? Fantastic!
+Check our guidelines for [contributing][contributing] and then explore our issues marked as <kbd>[help wanted](https://github.com/sign/translate/labels/help%20wanted)</kbd> or <kbd>[good first issue](https://github.com/sign/translate/labels/good%20first%20issue)</kbd>.
+
+**Find this useful? Give our repo a star :star: :arrow_up:.**
+
+[![Stargazers repo roster for @sign/translate](https://reporoster.com/stars/sign/translate)](https://github.com/sign/translate/stargazers)
+
+[wiki]: https://github.com/sign/translate/wiki/Spoken-to-Signed
+[contributing]: https://github.com/sign/.github/blob/main/CONTRIBUTING.md
+[project-board]: https://github.com/sign/translate/projects/1
+
+## Development
+
+### Prerequisites
+
+- Install [Node.js] which includes [Node Package Manager][npm]
+
+### Setting Up the Project
+
+Install dependencies locally:
+
+```bash
+npm install
+```
+
+Run the application:
+
+```bash
+npm start
+```
+
+Test the application:
+
+```bash
+npm test
+```
+
+[node.js]: https://nodejs.org/
+[npm]: https://www.npmjs.com/get-npm
+
+### Cite
+
+```bibtex
+@misc{moryossef2023signmt,
+    title={Rylo Translate: Effortless Real-Time Sign Language Translation},
+    author={Moryossef, Amit},
+    howpublished={\url{https://rylo.com/sign/translate/}},
+    year={2023}
+}
+```

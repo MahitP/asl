@@ -1,0 +1,20 @@
+# ASL Recognition & Translation ML Backend (Python 3.11)
+torch>=2.2.0
+mediapipe==0.10.14
+opencv-python-headless>=4.9.0,<4.12
+numpy>=1.26.0,<2.0.0
+scipy>=1.11.0
+scikit-learn>=1.4.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+websockets>=12.0
+python-multipart>=0.0.9
+requests>=2.31.0
+tqdm>=4.66.0
+pillow>=10.0.0
+
+# Optional: dataset download & retraining scripts (ml_backend/training/)
+datasets>=3.0.0,<3.3.0
+pyarrow>=15.0.0,<19.0.0
+huggingface-hub>=0.25.0
+kagglehub>=0.3.0

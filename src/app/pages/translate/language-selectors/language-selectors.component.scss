@@ -1,0 +1,45 @@
+:host {
+  display: flex;
+  align-items: center;
+  width: 100%;
+
+  &.spoken-to-signed {
+    flex-direction: row-reverse;
+  }
+}
+
+app-language-selector {
+  width: calc(50% - 18px);
+}
+
+#translation-direction-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 165, 60, 0.25);
+  background: rgba(255, 165, 60, 0.08);
+  cursor: pointer;
+  transition:
+    background 160ms ease,
+    transform 180ms ease,
+    border-color 160ms ease;
+
+  &:hover {
+    background: rgba(255, 165, 60, 0.2);
+    border-color: rgba(255, 165, 60, 0.55);
+    transform: scale(1.06);
+  }
+
+  &:active {
+    transform: scale(0.95);
+  }
+}
+
+#translation-direction {
+  font-size: 18px;
+  color: #f59e0b;
+}

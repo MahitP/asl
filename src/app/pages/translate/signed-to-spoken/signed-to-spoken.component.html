@@ -1,0 +1,212 @@
+<div class="s2t-shell">
+  <!-- Top Mode & Source Bar -->
+  <div class="s2t-toolbar">
+    <div class="segmented-group" role="tablist" aria-label="ASL recognition mode">
+      <button
+        type="button"
+        class="seg-btn"
+        [class.active]="mode === 'letters'"
+        (click)="selectRecognitionMode('letters')">
+        Fingerspelling (A–Z)
+      </button>
+      <button
+        type="button"
+        class="seg-btn"
+        [class.active]="mode === 'words'"
+        (click)="selectRecognitionMode('words')">
+        Words &amp; Sentences
+      </button>
+    </div>
+
+    <div class="source-actions">
+      @if (inputMode$ | async; as inputMode) {
+        <button
+          type="button"
+          class="source-btn"
+          [class.active]="inputMode === 'webcam'"
+          (click)="switchToWebcam()">
+          <ion-icon name="videocam-outline" />
+          <span>Live Camera</span>
+        </button>
+      }
+      <button type="button" class="source-btn" (click)="openVideoUpload()">
+        <ion-icon name="cloud-upload-outline" />
+        <span>Upload Video</span>
+      </button>
+    </div>
+
+    @if (health) {
+      <div class="engine-pill" [class.online]="health.connected">
+        <span class="status-dot"></span>
+        @if (health.connected) {
+          <span>
+            AI Engine ({{ health.device.toUpperCase() }}) ·
+            @if (mode === 'letters') {
+              {{ health.letterModelLoaded ? health.letterClasses + ' Letters Ready' : 'Training Letters...' }}
+            } @else {
+              {{ health.wordModelLoaded ? health.wordClasses + ' Words Ready' : 'Training Words...' }}
+            }
+          </span>
+        } @else {
+          <span>Connecting ML Backend (:8910)...</span>
+        }
+      </div>
+    }
+  </div>
+
+  <!-- Main Two-Column Translation Workspace -->
+  <div class="interface" [class.with-signwriting]="drawSignWriting$ | async">
+    <div class="sign-language">
+      @if (inputMode$ | async; as inputMode) {
+        @if (inputMode === 'upload') {
+          @if (videoState$ | async; as videoState) {
+            @if (!videoState.src) {
+              <div class="upload-placeholder" (click)="openVideoUpload()">
+                <ion-icon name="cloud-upload-outline" class="upload-hero-icon" />
+                <p class="upload-title">Upload an ASL Sign Video (.mp4 / .mov)</p>
+                <p class="upload-sub">
+                  Supports both hand-cropped fingerspelling clips and upper-body ASL word videos
+                </p>
+              </div>
+            } @else {
+              <app-video [displayControls]="true" [displayFps]="false" />
+            }
+          }
+        } @else {
+          @if (videoState$ | async; as videoState) {
+            @if (videoState.error && videoState.error !== 'starting' && !videoState.camera) {
+              <div class="camera-fallback">
+                <p>Camera unavailable ({{ videoState.error }}).</p>
+                <div class="fallback-btns">
+                  <button type="button" class="action-chip" (click)="switchToWebcam()">Retry Camera</button>
+                  <button type="button" class="action-chip primary" (click)="openVideoUpload()">
+                    Upload Sign Video Instead
+                  </button>
+                </div>
+              </div>
+            } @else {
+              <app-video [displayControls]="false" [displayFps]="false" />
+            }
+          }
+        }
+      }
+
+      <!-- Live Detection Overlay Bar Below Video -->
+      @if (live) {
+        <div class="telemetry-strip">
+          <div class="live-badge">
+            @if (analyzingVideo) {
+              <span class="badge-label">Analyzing uploaded video...</span>
+            } @else if (live.rawPrediction) {
+              <span class="pred-token">{{ live.rawPrediction }}</span>
+              <span class="pred-conf">{{ (live.confidence * 100).toFixed(0) }}%</span>
+            } @else {
+              <span class="badge-muted">
+                {{ mode === 'letters' ? 'Show hand to fingerspell...' : 'Raise hands to sign...' }}
+              </span>
+            }
+          </div>
+
+          @if (live.top5.length > 1) {
+            <div class="top-candidates">
+              @for (cand of live.top5.slice(0, 3); track cand.label) {
+                <span class="cand-chip">
+                  {{ cand.label }} <em>{{ (cand.confidence * 100).toFixed(0) }}%</em>
+                </span>
+              }
+            </div>
+          }
+        </div>
+      }
+    </div>
+
+    @if (drawSignWriting$ | async) {
+      <app-sign-writing />
+    }
+
+    <!-- Right Panel: Recognized English Output & Controls -->
+    <div class="translation-text">
+      <div class="output-body">
+        @if (analyzeError) {
+          <div class="error-banner">{{ analyzeError }}</div>
+        }
+
+        @if (mode === 'words' && live && live.glossTokens.length > 0) {
+          <div class="gloss-row">
+            <span class="gloss-tag">ASL Gloss Buffer:</span>
+            @for (g of live.glossTokens; track $index) {
+              <span class="gloss-pill">{{ g }}</span>
+            }
+          </div>
+        }
+
+        @if (spokenLanguageText$ | async; as translation) {
+          @if (translation.trim() !== '') {
+            <div class="recognized-output" id="recognized-asl-text">{{ translation }}</div>
+          } @else {
+            <div class="placeholder-output">
+              @if (mode === 'letters') {
+                Fingerspelled letters and words will appear here in real time...
+              } @else {
+                Signed ASL words and natural English sentences will appear here...
+              }
+            </div>
+          }
+        } @else {
+          <div class="placeholder-output">
+            @if (mode === 'letters') {
+              Fingerspelled letters and words will appear here in real time...
+            } @else {
+              Signed ASL words and natural English sentences will appear here...
+            }
+          </div>
+        }
+      </div>
+
+      <div class="output-footer">
+        <div class="quick-controls">
+          @if (mode === 'letters') {
+            <button type="button" class="action-chip" (click)="triggerCommand('space')" title="Insert Space">
+              Space
+            </button>
+            <button type="button" class="action-chip" (click)="triggerCommand('backspace')" title="Delete Last Letter">
+              <ion-icon name="backspace-outline" />
+              <span>Backspace</span>
+            </button>
+          } @else {
+            <button
+              type="button"
+              class="action-chip primary"
+              (click)="triggerCommand('flush')"
+              title="Translate buffered ASL glosses into a natural English sentence now">
+              <ion-icon name="sparkles-outline" />
+              <span>Translate Sentence</span>
+            </button>
+          }
+          <button type="button" class="action-chip" (click)="triggerCommand('clear')" title="Clear Transcript">
+            <ion-icon name="trash-outline" />
+            <span>Clear</span>
+          </button>
+        </div>
+
+        @if (spokenLanguageText$ | async; as translation) {
+          @if (translation.trim() !== '') {
+            <div class="tts-copy-actions">
+              <app-text-to-speech [lang]="spokenLanguage$ | async" [text]="translation"></app-text-to-speech>
+              <ion-button
+                class="circle-icon"
+                fill="clear"
+                shape="round"
+                (click)="copyTranslation()"
+                [attr.aria-label]="'translate.signed-to-spoken.actions.copy' | transloco"
+                [matTooltip]="'translate.signed-to-spoken.actions.copy' | transloco"
+                [matTooltipPosition]="'above'">
+                <ion-icon name="copy-outline" slot="icon-only" />
+              </ion-button>
+            </div>
+          }
+        }
+      </div>
+    </div>
+  </div>
+</div>

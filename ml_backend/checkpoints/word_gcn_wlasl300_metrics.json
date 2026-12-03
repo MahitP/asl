@@ -1,0 +1,10 @@
+{
+  "num_classes": 300,
+  "val_top1_pct": 63.9,
+  "val_top5_pct": 84.3,
+  "test_top1_pct": 58.68,
+  "test_top5_pct": 83.6,
+  "train_clips": 1897,
+  "val_clips": 446,
+  "test_clips": 317
+}
