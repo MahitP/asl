@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import math
 import random
 import time
@@ -35,6 +36,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from ml_backend.features.hand_features import (
     TOTAL_HAND_DIM,
+    hand_dims,
     extract_hand_frame_features,
     extract_hand_sequence_features,
 )
@@ -47,6 +49,32 @@ OUT_CKPT = CKPT_DIR / "letter_net_best.pt"
 METRICS_JSON = CKPT_DIR / "letter_net_metrics.json"
 
 WINDOW_SIZE = 16
+# v2 = palm-frame features for the confused letter groups (see hand_features.py).
+# Set ASL_FEATURE_VERSION=1 to reproduce the original 84-dim model.
+FEATURE_VERSION = int(os.environ.get("ASL_FEATURE_VERSION", "2"))
+STATIC_DIM, INPUT_DIM = hand_dims(FEATURE_VERSION)
+
+# Letter groups that visual models most often confuse; reported after training.
+CONFUSION_GROUPS = {
+    "closed_fist": ["A", "E", "M", "N", "S", "T"],
+    "two_finger": ["R", "U", "V", "K"],
+    "tilt_pairs": ["K", "P", "G", "Q"],
+    "G_H": ["G", "H"],
+    "circle": ["D", "F", "O", "X"],
+    "static_vs_motion": ["I", "J", "D", "Z"],
+}
+
+
+def rotate_landmarks_3d(lm: np.ndarray, yaw_deg: float, pitch_deg: float) -> np.ndarray:
+    """Rotate (..., 21, 3) landmarks around the wrist about the vertical (yaw) and
+    horizontal (pitch) axes, simulating different webcam viewpoints so the model
+    learns thumb/finger placement that is partly hidden from a straight-on camera."""
+    y, p = math.radians(yaw_deg), math.radians(pitch_deg)
+    Ry = np.array([[math.cos(y), 0, math.sin(y)], [0, 1, 0], [-math.sin(y), 0, math.cos(y)]], np.float32)
+    Rx = np.array([[1, 0, 0], [0, math.cos(p), -math.sin(p)], [0, math.sin(p), math.cos(p)]], np.float32)
+    R = Rx @ Ry
+    w = lm[..., 0:1, :]
+    return ((lm - w) @ R.T + w).astype(np.float32)
 
 
 def rotate_landmarks_2d(lm: np.ndarray, deg: float) -> np.ndarray:
@@ -117,7 +145,7 @@ class Phase1SequenceDataset(Dataset):
 
     def _make_static_seq(self, lm: np.ndarray) -> np.ndarray:
         if not self.augment:
-            f = extract_hand_frame_features(lm, prev_landmarks=None)
+            f = extract_hand_frame_features(lm, prev_landmarks=None, feature_version=FEATURE_VERSION)
             return np.repeat(f[None, :], WINDOW_SIZE, axis=0)
 
         # Geometric augmentations
@@ -126,6 +154,8 @@ class Phase1SequenceDataset(Dataset):
             lm[:, 0] = -lm[:, 0]
         deg = random.uniform(-18.0, 18.0)
         lm = rotate_landmarks_2d(lm, deg)
+        if random.random() < 0.8:
+            lm = rotate_landmarks_3d(lm, random.uniform(-20.0, 20.0), random.uniform(-15.0, 15.0))
         scale = random.uniform(0.85, 1.18)
         lm = (lm - lm[0:1]) * scale + lm[0:1]
 
@@ -141,7 +171,9 @@ class Phase1SequenceDataset(Dataset):
         feats = []
         for t in range(WINDOW_SIZE):
             prev = seq_lms[t - 1] if t > 0 else None
-            feats.append(extract_hand_frame_features(seq_lms[t], prev_landmarks=prev))
+            feats.append(
+                extract_hand_frame_features(seq_lms[t], prev_landmarks=prev, feature_version=FEATURE_VERSION)
+            )
         return np.stack(feats, axis=0)
 
     def _make_dynamic_seq(self, seq_lms: np.ndarray, label_str: str) -> np.ndarray:
@@ -159,6 +191,8 @@ class Phase1SequenceDataset(Dataset):
 
             deg = random.uniform(-15.0, 15.0)
             seq_lms = rotate_landmarks_2d(seq_lms, deg)
+            if random.random() < 0.8:
+                seq_lms = rotate_landmarks_3d(seq_lms, random.uniform(-20.0, 20.0), random.uniform(-15.0, 15.0))
 
             scale = random.uniform(0.85, 1.15)
             w0 = seq_lms[:, 0:1, :]
@@ -166,7 +200,8 @@ class Phase1SequenceDataset(Dataset):
             seq_lms += np.random.normal(0.0, 0.002, size=seq_lms.shape).astype(np.float32)
 
         return extract_hand_sequence_features(
-            list(seq_lms), is_left_hand=False, target_len=WINDOW_SIZE, aspect_ratio=1.0
+            list(seq_lms), is_left_hand=False, target_len=WINDOW_SIZE, aspect_ratio=1.0,
+            feature_version=FEATURE_VERSION,
         )
 
 
@@ -200,6 +235,28 @@ def evaluate(
     y = np.concatenate(y_all)
     acc = float((p == y).mean()) if len(y) > 0 else 0.0
     return acc, p, y
+
+
+def confusion_group_report(p: np.ndarray, y: np.ndarray, labels: List[str]) -> Dict:
+    """Per-group accuracy plus the most frequent within-group mistakes (true->pred)."""
+    out = {}
+    for name, group in CONFUSION_GROUPS.items():
+        ids = [labels.index(c) for c in group if c in labels]
+        mask = np.isin(y, ids)
+        if not mask.any():
+            continue
+        mistakes: Dict[str, int] = {}
+        for t, q in zip(y[mask], p[mask]):
+            if t != q and q in ids:
+                k = f"{labels[t]}->{labels[q]}"
+                mistakes[k] = mistakes.get(k, 0) + 1
+        top = sorted(mistakes.items(), key=lambda kv: -kv[1])[:5]
+        out[name] = {
+            "acc_pct": round(float((p[mask] == y[mask]).mean()) * 100.0, 2),
+            "n": int(mask.sum()),
+            "top_within_group_errors": dict(top),
+        }
+    return out
 
 
 def main() -> None:
@@ -276,7 +333,8 @@ def main() -> None:
 
     model = TemporalLetterNet(
         num_classes=len(labels),
-        input_dim=TOTAL_HAND_DIM,
+        input_dim=INPUT_DIM,
+        static_dim=STATIC_DIM,
         hidden_dim=256,
         dropout=0.20,
     ).to(device)
@@ -337,8 +395,9 @@ def main() -> None:
                     {
                         "labels": labels,
                         "config": {
-                            "input_dim": TOTAL_HAND_DIM,
-                            "static_dim": 78,
+                            "input_dim": INPUT_DIM,
+                            "static_dim": STATIC_DIM,
+                            "feature_version": FEATURE_VERSION,
                             "hidden_dim": 256,
                             "window_size": WINDOW_SIZE,
                         },
@@ -370,6 +429,8 @@ def main() -> None:
         "num_classes": len(labels),
         "labels": labels,
         "per_class_acc_pct": per_class,
+        "feature_version": FEATURE_VERSION,
+        "confusion_groups": confusion_group_report(val_p, val_y, labels),
     }
     METRICS_JSON.write_text(json.dumps(metrics, indent=2))
     print(f"\n=== Phase 1 Training Complete! Saved -> {OUT_CKPT} ===")
