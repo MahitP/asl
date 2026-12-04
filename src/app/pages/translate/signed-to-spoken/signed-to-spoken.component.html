@@ -1,11 +1,12 @@
 <div class="s2t-shell">
   <!-- Top Mode & Source Bar -->
   <div class="s2t-toolbar">
-    <div class="segmented-group" role="tablist" aria-label="ASL recognition mode">
+    <div class="segmented-group" role="group" aria-label="ASL recognition mode">
       <button
         type="button"
         class="seg-btn"
         [class.active]="mode === 'letters'"
+        [attr.aria-pressed]="mode === 'letters'"
         (click)="selectRecognitionMode('letters')">
         Fingerspelling (A–Z)
       </button>
@@ -13,6 +14,7 @@
         type="button"
         class="seg-btn"
         [class.active]="mode === 'words'"
+        [attr.aria-pressed]="mode === 'words'"
         (click)="selectRecognitionMode('words')">
         Words &amp; Sentences
       </button>
@@ -25,12 +27,12 @@
           class="source-btn"
           [class.active]="inputMode === 'webcam'"
           (click)="switchToWebcam()">
-          <ion-icon name="videocam-outline" />
+          <ion-icon name="videocam-outline" aria-hidden="true" />
           <span>Live Camera</span>
         </button>
       }
       <button type="button" class="source-btn" (click)="openVideoUpload()">
-        <ion-icon name="cloud-upload-outline" />
+        <ion-icon name="cloud-upload-outline" aria-hidden="true" />
         <span>Upload Video</span>
       </button>
     </div>
@@ -62,7 +64,7 @@
           @if (videoState$ | async; as videoState) {
             @if (!videoState.src) {
               <div class="upload-placeholder" (click)="openVideoUpload()">
-                <ion-icon name="cloud-upload-outline" class="upload-hero-icon" />
+                <ion-icon name="cloud-upload-outline" class="upload-hero-icon" aria-hidden="true" />
                 <p class="upload-title">Upload an ASL Sign Video (.mp4 / .mov)</p>
                 <p class="upload-sub">
                   Supports both hand-cropped fingerspelling clips and upper-body ASL word videos
@@ -170,7 +172,7 @@
               Space
             </button>
             <button type="button" class="action-chip" (click)="triggerCommand('backspace')" title="Delete Last Letter">
-              <ion-icon name="backspace-outline" />
+              <ion-icon name="backspace-outline" aria-hidden="true" />
               <span>Backspace</span>
             </button>
           } @else {
@@ -179,12 +181,12 @@
               class="action-chip primary"
               (click)="triggerCommand('flush')"
               title="Translate buffered ASL glosses into a natural English sentence now">
-              <ion-icon name="sparkles-outline" />
+              <ion-icon name="sparkles-outline" aria-hidden="true" />
               <span>Translate Sentence</span>
             </button>
           }
           <button type="button" class="action-chip" (click)="triggerCommand('clear')" title="Clear Transcript">
-            <ion-icon name="trash-outline" />
+            <ion-icon name="trash-outline" aria-hidden="true" />
             <span>Clear</span>
           </button>
         </div>

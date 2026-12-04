@@ -12,6 +12,10 @@ p {
   font-weight: 400;
   margin-top: 8px;
   margin-bottom: 26px;
+
+  @media (prefers-color-scheme: dark) {
+    color: #a8a09a;
+  }
 }
 
 button {
