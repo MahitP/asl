@@ -36,6 +36,7 @@ from ml_backend.features.holistic_features import (
     SHOULDER_R,
     preprocess_holistic_segment,
 )
+from ml_backend.device import cpu_state_dict, select_device
 from ml_backend.models.sign_gcn_transformer import (
     SignGCNTransformer,
     classify_holistic_segment,
@@ -227,7 +228,7 @@ def main() -> None:
     train_ds = WLASLDataset(train_X, train_y, max_frames=MAX_FRAMES, augment=True)
     train_loader = DataLoader(train_ds, batch_size=32, shuffle=True, drop_last=True, num_workers=0)
 
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = select_device()
     # Scale transformer capacity cleanly for WLASL-300 (matching Sign2Text's 347-class config.json)
     is_large = num_classes >= 200
     cfg = {
@@ -344,8 +345,8 @@ def main() -> None:
                     {
                         "config": cfg,
                         "label2idx": label2idx,
-                        "model_state": model.state_dict(),
-                        "ema_state": eval_net.state_dict(),
+                        "model_state": cpu_state_dict(model),
+                        "ema_state": cpu_state_dict(eval_net),
                         "best_val_acc": val_t1,
                         "best_val_top5": val_t5,
                     },
