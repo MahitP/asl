@@ -5,9 +5,11 @@
   position: relative;
 
   color: black;
+  background-color: white;
 
   @media (prefers-color-scheme: dark) {
     color: white;
+    background-color: #191412;
   }
 }
 
