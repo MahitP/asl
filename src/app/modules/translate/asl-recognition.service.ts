@@ -27,6 +27,8 @@ export interface LiveRecognitionState {
   rawPrediction: string | null;
   confidence: number;
   top5: TopCandidate[];
+  unknownSign: boolean;
+  unknownMessage: string;
   currentWord: string;
   glossTokens: string[];
   spotterState: string;
@@ -52,6 +54,8 @@ const INITIAL_LIVE: LiveRecognitionState = {
   rawPrediction: null,
   confidence: 0,
   top5: [],
+  unknownSign: false,
+  unknownMessage: '',
   currentWord: '',
   glossTokens: [],
   spotterState: 'idle',
@@ -283,6 +287,8 @@ export class AslRecognitionService implements OnDestroy {
       rawPrediction,
       confidence: Number(msg.confidence || 0),
       top5: Array.isArray(msg.top5) ? msg.top5 : [],
+      unknownSign: mode === 'words' && Boolean(msg.unknown_sign),
+      unknownMessage: mode === 'words' ? msg.unknown_message || '' : '',
       currentWord: msg.current_word || '',
       glossTokens: Array.isArray(msg.gloss_tokens) ? msg.gloss_tokens : [],
       spotterState: msg.spotter_state || (handsVisible ? 'tracking' : 'idle'),

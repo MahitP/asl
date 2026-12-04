@@ -184,6 +184,11 @@ def _landmarks_dict_to_21x3(hand_lms: Optional[List[Dict[str, float]]]) -> Optio
     return arr
 
 
+UNKNOWN_SIGN_MESSAGE = "I don't know this sign. Try fingerspelling it."
+UNSURE_MAX_CONF = 0.45   # below this top score, a close runner-up means "unsure"
+UNSURE_MIN_MARGIN = 0.10  # minimum gap between the top two words to trust the top one
+
+
 class WordRecognitionSession:
     """Per-WebSocket session for Phase 2 Word + Sentence recognition."""
 
@@ -198,6 +203,10 @@ class WordRecognitionSession:
         self.last_source: str = ""
         self.raw_label: Optional[str] = None
         self.raw_conf: float = 0.0
+        # Unknown-sign feedback: a sign was detected (SignSpotter emitted a segment)
+        # but the word model is not confident which word it is.
+        self.unknown_sign: bool = False
+        self.unknown_count: int = 0
         self.top5: List[Dict[str, Any]] = []
 
     def reset(self) -> None:
@@ -291,12 +300,20 @@ class WordRecognitionSession:
         self.raw_label = self.top5[0]["label"]
         self.raw_conf = self.top5[0]["confidence"]
 
-        if self.raw_conf >= self.conf_threshold:
+        # Also treat a near-tie between the top two words as "unsure", even when the
+        # top score clears the threshold (e.g. 30% vs 28% is a coin flip).
+        second = self.top5[1]["confidence"] if len(self.top5) > 1 else 0.0
+        ambiguous = self.raw_conf < UNSURE_MAX_CONF and (self.raw_conf - second) < UNSURE_MIN_MARGIN
+
+        if self.raw_conf >= self.conf_threshold and not ambiguous:
+            self.unknown_sign = False
             added = self.gloss_buf.add(self.raw_label, self.raw_conf)
             if added:
                 self.sentence_det.notify_sign_added()
             return "sign_accepted"
-        return "sign_rejected"
+        self.unknown_sign = True
+        self.unknown_count += 1
+        return "sign_unknown"
 
     def _snapshot(self, event: str) -> Dict[str, Any]:
         return {
@@ -308,6 +325,9 @@ class WordRecognitionSession:
             "raw_word": self.raw_label,
             "confidence": self.raw_conf,
             "top5": self.top5,
+            "unknown_sign": self.unknown_sign,
+            "unknown_message": UNKNOWN_SIGN_MESSAGE if self.unknown_sign else "",
+            "unknown_count": self.unknown_count,
             "gloss_tokens": self.gloss_buf.current_gloss,
             "sentences": self.gloss_buf.translations,
             "last_sentence": self.last_sentence,
