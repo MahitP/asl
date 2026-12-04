@@ -482,6 +482,7 @@ async def analyze_video(
                     is_left_hand=False,
                     target_len=registry.letter_model.window_size,
                     aspect_ratio=vid_aspect,
+                    feature_version=getattr(registry.letter_model, "feature_version", 1),
                 )
                 best_l, best_p, top5 = registry.letter_model.predict_sequence(seq_feat)
                 best_u = best_l.upper()
