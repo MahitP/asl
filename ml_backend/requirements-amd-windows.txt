@@ -1,0 +1,7 @@
+# Extra install for Windows PCs with an AMD (or Intel) GPU.
+# torch-directml requires a specific PyTorch version, so install it in a fresh venv:
+#   pip install -r ml_backend/requirements.txt
+#   pip install -r ml_backend/requirements-amd-windows.txt
+# If it downgrades torch, that is expected. Check with:
+#   python -c "import torch_directml; print(torch_directml.device_name(0))"
+torch-directml
