@@ -99,6 +99,8 @@
           <div class="live-badge">
             @if (analyzingVideo) {
               <span class="badge-label">Analyzing uploaded video...</span>
+            } @else if (live.unknownSign) {
+              <span class="pred-unknown">{{ live.unknownMessage }}</span>
             } @else if (live.rawPrediction) {
               <span class="pred-token">{{ live.rawPrediction }}</span>
               <span class="pred-conf">{{ (live.confidence * 100).toFixed(0) }}%</span>
@@ -111,6 +113,9 @@
 
           @if (live.top5.length > 1) {
             <div class="top-candidates">
+              @if (live.unknownSign) {
+                <span class="badge-muted">Maybe:</span>
+              }
               @for (cand of live.top5.slice(0, 3); track cand.label) {
                 <span class="cand-chip">
                   {{ cand.label }} <em>{{ (cand.confidence * 100).toFixed(0) }}%</em>
