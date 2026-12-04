@@ -34,6 +34,64 @@ STATIC_HAND_DIM = 78
 VELOCITY_HAND_DIM = 6
 TOTAL_HAND_DIM = STATIC_HAND_DIM + VELOCITY_HAND_DIM  # 84
 
+# Feature version 2 adds 11 palm-frame dims targeting the classic confusion groups
+# (M/N/S/T/A/E, R/U/V, K/P, G/Q, G/H). Version 1 stays the default so existing
+# checkpoints keep working; new checkpoints record `feature_version` in their config.
+PALM_FRAME_DIM = 11
+STATIC_HAND_DIM_V2 = STATIC_HAND_DIM + PALM_FRAME_DIM  # 89
+TOTAL_HAND_DIM_V2 = STATIC_HAND_DIM_V2 + VELOCITY_HAND_DIM  # 95
+
+
+def hand_dims(feature_version: int = 1) -> tuple:
+    """Return (static_dim, total_dim) for a feature version."""
+    if feature_version == 2:
+        return STATIC_HAND_DIM_V2, TOTAL_HAND_DIM_V2
+    return STATIC_HAND_DIM, TOTAL_HAND_DIM
+
+
+def extract_palm_frame_features(lm: np.ndarray) -> np.ndarray:
+    """
+    11 extra dims computed in a hand-attached palm coordinate frame:
+      axes: u = index MCP(5) -> pinky MCP(17), v = wrist(0) -> middle MCP(9)
+            (orthogonalised), n = u x v (palm normal, points out of the palm).
+      [0..2]  thumb tip (4) in palm frame / scale. u says WHICH finger the thumb sits
+              under (T: index, N: index+middle, M: three fingers, A: beside index);
+              n says in FRONT of the curled fingers (S) or tucked behind (M/N/T/E).
+      [3..6]  signed depth of fingertips 8,12,16,20 along n / scale (E vs S curl depth,
+              R crossing changes index/middle depth order, G vs H stacked fingers).
+      [7]     index/middle crossing: u-coordinate of tip 12 minus tip 8 / scale
+              (negative = middle crossed over index = R; ~0 = U; positive spread = V).
+      [8..10] unit pointing direction wrist->middle MCP in camera space (gravity-aware
+              orientation: separates K/P and G/Q, which share a handshape but point
+              up/forward vs down).
+    """
+    scale = compute_palm_scale(lm)
+    u = lm[17] - lm[5]
+    v = lm[9] - lm[0]
+    u_n = float(np.linalg.norm(u))
+    if u_n < 1e-6:
+        return np.zeros(PALM_FRAME_DIM, dtype=np.float32)
+    u = u / u_n
+    v = v - np.dot(v, u) * u
+    v_n = float(np.linalg.norm(v))
+    if v_n < 1e-6:
+        return np.zeros(PALM_FRAME_DIM, dtype=np.float32)
+    v = v / v_n
+    n = np.cross(u, v)
+    origin = lm[5]  # index MCP: u=0 at index, u~1*span at pinky
+
+    def to_palm(pt):
+        d = (pt - origin) / scale
+        return np.array([np.dot(d, u), np.dot(d, v), np.dot(d, n)], dtype=np.float32)
+
+    thumb = to_palm(lm[4])
+    depths = np.array([to_palm(lm[i])[2] for i in (8, 12, 16, 20)], dtype=np.float32)
+    cross = np.array([to_palm(lm[12])[0] - to_palm(lm[8])[0]], dtype=np.float32)
+    point = lm[9] - lm[0]
+    p_n = float(np.linalg.norm(point))
+    point = (point / p_n if p_n > 1e-6 else np.zeros(3)).astype(np.float32)
+    return np.concatenate([thumb, depths, cross, point]).astype(np.float32)
+
 THUMB_DIST_TARGETS = (8, 12, 16, 20, 6, 10, 14)
 FINGER_EXT_PAIRS = ((4, 1), (8, 5), (12, 9), (16, 13), (20, 17))
 ADJ_SPREAD_PAIRS = ((8, 12), (12, 16), (16, 20))
@@ -65,9 +123,9 @@ def compute_palm_scale(lm: np.ndarray) -> float:
 
 
 def extract_static_hand_features(
-    landmarks: np.ndarray, is_left_hand: bool = False
+    landmarks: np.ndarray, is_left_hand: bool = False, feature_version: int = 1
 ) -> np.ndarray:
-    """Extract 78-dim static geometric feature vector from (21, 3) landmarks."""
+    """Extract 78-dim (v1) or 89-dim (v2) static feature vector from (21, 3) landmarks."""
     lm = canonicalize_hand_landmarks(landmarks, is_left_hand=is_left_hand)
     scale = compute_palm_scale(lm)
 
@@ -104,9 +162,10 @@ def extract_static_hand_features(
     else:
         normal = np.zeros(3, dtype=np.float32)
 
-    feat = np.concatenate(
-        [coords_60, thumb_dists, exts, spreads, normal.astype(np.float32)], axis=0
-    )
+    parts = [coords_60, thumb_dists, exts, spreads, normal.astype(np.float32)]
+    if feature_version == 2:
+        parts.append(extract_palm_frame_features(lm))
+    feat = np.concatenate(parts, axis=0)
     return np.clip(feat, -10.0, 10.0).astype(np.float32)
 
 
@@ -115,12 +174,15 @@ def extract_hand_frame_features(
     prev_landmarks: Optional[np.ndarray] = None,
     is_left_hand: bool = False,
     aspect_ratio: float = 1.0,
+    feature_version: int = 1,
 ) -> np.ndarray:
-    """Extract full 84-dim (78 static + 6 velocity) feature vector for one frame."""
+    """Extract full per-frame vector: 84 dims (v1) or 95 dims (v2) incl. 6 velocity."""
     lm = canonicalize_hand_landmarks(
         landmarks, is_left_hand=is_left_hand, aspect_ratio=aspect_ratio
     )
-    static_78 = extract_static_hand_features(lm, is_left_hand=False)
+    static_78 = extract_static_hand_features(
+        lm, is_left_hand=False, feature_version=feature_version
+    )
 
     vel_6 = np.zeros(VELOCITY_HAND_DIM, dtype=np.float32)
     if prev_landmarks is not None:
@@ -148,11 +210,12 @@ def extract_hand_sequence_features(
     is_left_hand: bool = False,
     target_len: int = 16,
     aspect_ratio: float = 1.0,
+    feature_version: int = 1,
 ) -> np.ndarray:
-    """Convert a sequence of (21, 3) landmarks into a fixed (target_len, 84) array."""
+    """Convert a sequence of (21, 3) landmarks into a fixed (target_len, D) array."""
     n = len(landmarks_seq)
     if n == 0:
-        return np.zeros((target_len, TOTAL_HAND_DIM), dtype=np.float32)
+        return np.zeros((target_len, hand_dims(feature_version)[1]), dtype=np.float32)
 
     if n == 1:
         f0 = extract_hand_frame_features(
@@ -160,6 +223,7 @@ def extract_hand_sequence_features(
             prev_landmarks=None,
             is_left_hand=is_left_hand,
             aspect_ratio=aspect_ratio,
+            feature_version=feature_version,
         )
         return np.repeat(f0[None, :], target_len, axis=0)
 
@@ -185,5 +249,9 @@ def extract_hand_sequence_features(
     feats = []
     for t in range(target_len):
         prev = resampled[t - 1] if t > 0 else None
-        feats.append(extract_hand_frame_features(resampled[t], prev, is_left_hand=False))
+        feats.append(
+            extract_hand_frame_features(
+                resampled[t], prev, is_left_hand=False, feature_version=feature_version
+            )
+        )
     return np.stack(feats, axis=0)

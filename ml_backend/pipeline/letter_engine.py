@@ -150,6 +150,7 @@ class LetterRecognitionEngine:
             prev_landmarks=self._prev_landmarks,
             is_left_hand=False,
             aspect_ratio=1.0,
+            feature_version=getattr(self.model, "feature_version", 1) if self.model else 1,
         )
         self._prev_landmarks = lm_canon
         self._window.append(feat_84)
