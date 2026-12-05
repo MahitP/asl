@@ -31,14 +31,20 @@ def main() -> None:
     def letter_runs(folder: Path) -> list:
         # standard participant folds only (letters_P1_P2.json ...); experiments use other tags
         runs = [load(p) for p in sorted(folder.glob("letters_P*.json"))]
-        live = folder / "letter_net_metrics.json" if folder.name == "v1" else CKPT / "letter_net_metrics.json"
+        live = folder / "letter_net_metrics.json" if folder.name != "folds" else CKPT / "letter_net_metrics.json"
         if live.exists() and "unseen_signers_acc_pct" in load(live):
             runs.append(load(live))
         return runs
 
-    evals = {tag: EVAL / f"letters_eval{tag}.json" for tag in ("_v1", "")}
-    lf = letter_runs(CKPT / "folds")
-    for name, runs, tag in (("Letters v1 (Phase 0)", letter_runs(CKPT / "folds" / "v1"), "_v1"), ("Letters v2", lf, "")):
+    lf = letter_runs(CKPT / "folds")  # the current (live) letter model's folds
+    versions = [("Letters v1 (Phase 0)", letter_runs(CKPT / "folds" / "v1"), "_v1")]
+    if (CKPT / "folds" / "v2").exists():  # v3 trained: v2 was archived by run_letters_v3.sh
+        versions += [("Letters v2 (Phase 1)", letter_runs(CKPT / "folds" / "v2"), "_v2"), ("Letters v3", lf, "")]
+    else:
+        versions += [("Letters v2", lf, "")]
+    current = versions[-1][0]
+    evals = {tag: EVAL / f"letters_eval{tag}.json" for _, _, tag in versions}
+    for name, runs, tag in versions:
         if not runs:
             continue
         rows.append(
@@ -97,17 +103,17 @@ def main() -> None:
         worst = sorted(
             ((l, v) for m in lf for l, v in m["unseen_signers_per_letter_pct"].items()), key=lambda t: t[1]
         )[:6]
-        notes.append("- Letters, weakest letter/fold results: " + ", ".join(f"{l} {v:.0f}%" for l, v in worst))
+        notes.append(f"- {current}, weakest letter/fold results: " + ", ".join(f"{l} {v:.0f}%" for l, v in worst))
     v2 = [m for m in lf if "temperature" in m]
     if v2:
         notes.append(
-            f"- Letters v2: unseen letters read as NOTHING {mean_std([m['unseen_letters_called_nothing_pct'] for m in v2])}%; "
+            f"- {current}: unseen letters read as NOTHING {mean_std([m['unseen_letters_called_nothing_pct'] for m in v2])}%; "
             f"NOTHING (digits 3/4/5/7/8) recognised {mean_std([m['unseen_nothing_recall_pct'] for m in v2])}%; "
             f"motion holdout J {mean_std([m['motion_holdout_per_letter_pct']['J'] for m in v2])}%, "
             f"Z {mean_std([m['motion_holdout_per_letter_pct']['Z'] for m in v2])}% (same signers as training)."
         )
         notes.append(
-            "- Letters v2 calibration error on unseen signers: "
+            f"- {current} calibration error on unseen signers: "
             f"{mean_std([m['unseen_calibration_error_pct']['before'] for m in v2])}% before temperature scaling, "
             f"{mean_std([m['unseen_calibration_error_pct']['after'] for m in v2])}% after."
         )
