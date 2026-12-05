@@ -14,6 +14,7 @@ import numpy as np
 CKPT = Path(__file__).resolve().parents[1] / "checkpoints"
 OUT = Path(__file__).resolve().parents[1] / "RESULTS.md"
 EVAL = Path(__file__).resolve().parent
+NOTES = EVAL / "results_notes.md"  # hand-written sections appended to RESULTS.md as is
 
 
 def load(p: Path) -> dict:
@@ -28,7 +29,8 @@ def main() -> None:
     rows = ["| Model | Test set | Who is in the test set | Top-1 % | Top-5 % |", "|---|---|---|---|---|"]
 
     def letter_runs(folder: Path) -> list:
-        runs = [load(p) for p in sorted(folder.glob("letters_*.json"))]
+        # standard participant folds only (letters_P1_P2.json ...); experiments use other tags
+        runs = [load(p) for p in sorted(folder.glob("letters_P*.json"))]
         live = folder / "letter_net_metrics.json" if folder.name == "v1" else CKPT / "letter_net_metrics.json"
         if live.exists() and "unseen_signers_acc_pct" in load(live):
             runs.append(load(live))
@@ -64,6 +66,21 @@ def main() -> None:
                 f"| Words WLASL-{k} | {len(folds)} signer folds | signers never seen in training "
                 f"| {mean_std([f['top1_pct'] for f in folds])} | {mean_std([f['top5_pct'] for f in folds])} |"
             )
+
+    # Letter experiments on the two ablation folds (test P3,P4 and P7,P8; calibration P10)
+    exp_rows = []
+    for tag, what, folder in (
+        ("abl_full_P10", "Letters v2 recipe (baseline)", CKPT / "folds" / "ablation"),
+        ("f2", "+ palm-frame features (PR #2)", CKPT / "folds"),
+        ("saa", "+ all 1,000 SignAlphaSet images per letter", CKPT / "folds"),
+        ("saa_f2", "+ both", CKPT / "folds"),
+    ):
+        pairs = ("P3_P4", "P7_P8")
+        hg = [load(p)["unseen_signers_acc_pct"] for pr in pairs if (p := folder / f"letters_{tag}_{pr}.json").exists()]
+        cc0 = [load(p)["cc0_asl_alphabet_test"]["letter_acc_pct"] for pr in pairs
+               if (p := EVAL / f"letters_eval_{tag}_{pr}.json").exists()]
+        if hg:
+            exp_rows.append(f"| {what} | {mean_std(hg)} ({len(hg)} folds) | {mean_std(cc0)} |")
 
     notes = []
     for k in (100, 300):
@@ -103,6 +120,11 @@ def main() -> None:
         + "\n\n"
         + "\n".join(notes)
         + "\n"
+        + ("\n## Letter experiments\n\nSame two participant folds for every row (test P3,P4 and P7,P8; calibration P10), "
+           "so rows compare with each other, not with the 5-fold numbers above.\n\n"
+           "| Letter model | ASL-HG unseen participants, top-1 % | CC0 photos, top-1 % |\n|---|---|---|\n"
+           + "\n".join(exp_rows) + "\n" if exp_rows else "")
+        + (NOTES.read_text() if NOTES.exists() else "")
     )
     print(OUT.read_text())
 

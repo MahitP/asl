@@ -64,6 +64,8 @@ This repository extends **Sign Translate** with a local PyTorch + MediaPipe **Si
   - **WLASL-100** (`ml_backend/checkpoints/word_gcn_wlasl100.pt`): **69.0%** Top-1 / **89.0%** Top-5 on the official test split; **63.5% ± 5.8** Top-1 on unseen signers.
   - WLASL's official split puts the same signers in train and test, so the unseen-signer numbers are the ones to expect for a new user. Full table and method: [`ml_backend/RESULTS.md`](ml_backend/RESULTS.md).
 - **Gloss-to-English Translation:** Motion-hysteresis `SignSpotter` + `GlossBuffer` + local Ollama LLM (`qwen2.5:3b-instruct`) with anti-hallucination validation and deterministic fallback normalization.
+- **Unknown signs:** when a sign is detected but the word model is unsure (top score below the threshold, or two words nearly tied), the app says "I don't know this sign. Try fingerspelling it." with its top guesses, and the sign is not sent to the LLM.
+- **Bigger vocabularies:** `ml_backend/training/extract_aslcitizen.py` adds ASL Citizen words to the WLASL-300 vocabulary (research use only); see the script's header for the commands.
 - **Attribution:** See [`ml_backend/ATTRIBUTION.md`](ml_backend/ATTRIBUTION.md) and [`LICENSE.md`](LICENSE.md).
 
 ### Quick Start (UI + ASL ML Engine)
@@ -78,6 +80,8 @@ npm install
 # 2. Create Python 3.11 venv & install ML backend dependencies
 python3.11 -m venv ml_backend/.venv
 ml_backend/.venv/bin/pip install -r ml_backend/requirements.txt
+#    Training picks Apple MPS, then CUDA/AMD ROCm, then DirectML, then CPU (ASL_DEVICE=cpu|mps|cuda|directml to force).
+#    Windows + AMD GPU: also install ml_backend/requirements-amd-windows.txt
 
 # 3. (Optional) Enable local LLM gloss-to-English sentence polishing
 ollama pull qwen2.5:3b-instruct
