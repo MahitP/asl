@@ -66,12 +66,7 @@ LETTER_CKPT_PATH = CKPT_DIR / "letter_net_best.pt"
 WORD_CKPT_PATH = CKPT_DIR / "word_gcn_best.pt"
 
 
-def select_device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
+from ml_backend.device import select_device  # noqa: E402  (MPS, CUDA/ROCm, DirectML, CPU)
 
 
 class ModelRegistry:
