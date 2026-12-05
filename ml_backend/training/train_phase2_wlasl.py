@@ -193,7 +193,19 @@ def main() -> None:
         help="Path to phase2_wlasl{K}.npz dataset bundle.",
     )
     parser.add_argument("--epochs", type=int, default=160)
+    parser.add_argument(
+        "--out-ckpt",
+        type=str,
+        default="",
+        help="Save to this checkpoint instead of word_gcn_best.pt (keeps the app's model untouched).",
+    )
+    parser.add_argument("--no-reload", action="store_true", help="Don't hot-reload the running app.")
     args = parser.parse_args()
+    global OUT_CKPT, METRICS_JSON
+    if args.out_ckpt:
+        OUT_CKPT = Path(args.out_ckpt)
+        METRICS_JSON = OUT_CKPT.with_name(OUT_CKPT.stem + "_metrics.json")
+        args.no_reload = True  # a side checkpoint is not what the app loads
 
     random.seed(42)
     np.random.seed(42)
@@ -205,7 +217,7 @@ def main() -> None:
 
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     # Preserve existing WLASL-100 checkpoint before training a larger vocabulary
-    if OUT_CKPT.exists() and "300" in data_path.name:
+    if not args.out_ckpt and OUT_CKPT.exists() and "300" in data_path.name:
         backup_100 = CKPT_DIR / "word_gcn_wlasl100.pt"
         if not backup_100.exists():
             shutil.copy2(OUT_CKPT, backup_100)
@@ -368,13 +380,16 @@ def main() -> None:
         "val_clips": len(val_X),
         "test_clips": len(test_X),
     }
-    metrics_file = CKPT_DIR / f"word_gcn_wlasl{num_classes}_metrics.json"
-    metrics_file.write_text(json.dumps(metrics, indent=2))
+    if not args.out_ckpt:
+        metrics_file = CKPT_DIR / f"word_gcn_wlasl{num_classes}_metrics.json"
+        metrics_file.write_text(json.dumps(metrics, indent=2))
     METRICS_JSON.write_text(json.dumps(metrics, indent=2))
     print(f"\n=== Phase 2 WLASL-{num_classes} Training Complete! Saved -> {OUT_CKPT} ===")
     print(json.dumps(metrics, indent=2))
 
     # Automatically hot-reload live ML server on :8910 if running
+    if args.no_reload:
+        return
     try:
         r = requests.post("http://127.0.0.1:8910/reload", timeout=5)
         if r.ok:
