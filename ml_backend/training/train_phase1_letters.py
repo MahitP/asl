@@ -40,6 +40,7 @@ from ml_backend.features.hand_features import (
     extract_hand_frame_features,
     extract_hand_sequence_features,
 )
+from ml_backend.device import cpu_state_dict, select_device
 from ml_backend.models.letter_net import TemporalLetterNet
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -328,7 +329,7 @@ def main() -> None:
     unseen_loader = DataLoader(unseen_hf_ds, batch_size=512, shuffle=False, num_workers=2)
     val_loader = DataLoader(full_val_ds, batch_size=512, shuffle=False, num_workers=2)
 
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = select_device()
     print(f"Training TemporalLetterNet ({len(labels)} classes) on {device}...")
 
     model = TemporalLetterNet(
@@ -401,8 +402,8 @@ def main() -> None:
                             "hidden_dim": 256,
                             "window_size": WINDOW_SIZE,
                         },
-                        "model_state": model.state_dict(),
-                        "ema_state": ema_model.state_dict(),
+                        "model_state": cpu_state_dict(model),
+                        "ema_state": cpu_state_dict(ema_model),
                         "feat_mean": feat_mean,
                         "feat_std": feat_std,
                         "best_val_acc": best_val_acc,
