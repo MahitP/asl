@@ -283,7 +283,8 @@ class WordRecognitionSession:
     def _classify_segment(self, segment: np.ndarray) -> str:
         mf = int(self.reg.word_cfg.get("max_frames", 64))
         probs = classify_holistic_segment(
-            self.reg.word_model, segment, max_frames=mf, device=self.reg.device
+            self.reg.word_model, segment, max_frames=mf, device=self.reg.device,
+            temperature=float(self.reg.word_cfg.get("temperature", 1.0)),
         )
         k = min(5, len(self.reg.word_i2l))
         tv, ti = probs.topk(k)

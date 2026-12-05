@@ -1,0 +1,78 @@
+{
+  "checkpoint": "ml_backend/checkpoints/word_gcn_wlasl300.pt",
+  "classes": 300,
+  "temperature": 0.8985,
+  "val_clips": 446,
+  "test_clips": 317,
+  "test_top1_pct": 57.41,
+  "test_calibration_error_pct": {
+    "before": 8.13,
+    "after": 10.38
+  },
+  "unknown_rule_on_test": {
+    "uncalibrated": {
+      "threshold_0.1": {
+        "accepted_pct": 81.4,
+        "accepted_correct_pct": 64.7,
+        "rejected_correct_pct": 25.4
+      },
+      "threshold_0.15": {
+        "accepted_pct": 81.4,
+        "accepted_correct_pct": 64.7,
+        "rejected_correct_pct": 25.4
+      },
+      "threshold_0.2": {
+        "accepted_pct": 80.4,
+        "accepted_correct_pct": 65.1,
+        "rejected_correct_pct": 25.8
+      },
+      "threshold_0.25": {
+        "accepted_pct": 76.7,
+        "accepted_correct_pct": 67.5,
+        "rejected_correct_pct": 24.3
+      },
+      "threshold_0.35": {
+        "accepted_pct": 69.1,
+        "accepted_correct_pct": 70.8,
+        "rejected_correct_pct": 27.6
+      },
+      "threshold_0.5": {
+        "accepted_pct": 57.7,
+        "accepted_correct_pct": 76.0,
+        "rejected_correct_pct": 32.1
+      }
+    },
+    "calibrated": {
+      "threshold_0.1": {
+        "accepted_pct": 86.1,
+        "accepted_correct_pct": 63.4,
+        "rejected_correct_pct": 20.5
+      },
+      "threshold_0.15": {
+        "accepted_pct": 86.1,
+        "accepted_correct_pct": 63.4,
+        "rejected_correct_pct": 20.5
+      },
+      "threshold_0.2": {
+        "accepted_pct": 84.2,
+        "accepted_correct_pct": 64.4,
+        "rejected_correct_pct": 20.0
+      },
+      "threshold_0.25": {
+        "accepted_pct": 82.6,
+        "accepted_correct_pct": 64.9,
+        "rejected_correct_pct": 21.8
+      },
+      "threshold_0.35": {
+        "accepted_pct": 75.1,
+        "accepted_correct_pct": 68.5,
+        "rejected_correct_pct": 24.1
+      },
+      "threshold_0.5": {
+        "accepted_pct": 64.0,
+        "accepted_correct_pct": 73.9,
+        "rejected_correct_pct": 28.1
+      }
+    }
+  }
+}

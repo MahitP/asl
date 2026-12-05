@@ -157,6 +157,7 @@ def build_plan(
     base_label2idx: Dict[str, int],
     new_words: int,
     min_train_videos: int,
+    priority: List[str] = (),
 ) -> Tuple[Dict[str, int], Dict[str, int], Dict]:
     """
     Returns (label2idx, citizen_gloss -> class_idx, stats).
@@ -184,8 +185,10 @@ def build_plan(
         for root_g, cnt in train_counts.items()
         if root_g not in base_by_root and cnt >= min_train_videos
     ]
-    candidates.sort(key=lambda t: (-t[0], t[1]))
-    chosen = [root_g for _, root_g in candidates[:new_words]]
+    # Words from --words-file first (in file order), then the most-recorded words.
+    rank = {gloss_base(g): i for i, g in enumerate(priority)}
+    candidates.sort(key=lambda t: (rank.get(t[1], len(rank)), -t[0], t[1]))
+    chosen = [root_g for _, root_g in (candidates if new_words < 0 else candidates[:new_words])]
     for root_g in chosen:
         label2idx[root_g] = len(label2idx)
         for raw in raw_by_root[root_g]:
@@ -195,6 +198,8 @@ def build_plan(
         "existing_classes": len(base_label2idx),
         "existing_words_also_in_citizen": len(overlap),
         "new_words_added": len(chosen),
+        "words_file_matched": sum(1 for c in chosen if c in rank),
+        "words_file_missing": sorted(g for g in rank if g not in raw_by_root)[:50],
         "total_classes": len(label2idx),
         "citizen_words_total": len(raw_by_root),
         "new_word_train_videos_min": min((train_counts[c] for c in chosen), default=0),
@@ -293,7 +298,9 @@ def main() -> None:
     ap.add_argument("--root", help="Extracted ASL_Citizen folder")
     ap.add_argument("--zip", help="ASL_Citizen.zip (extracted next to it if --root not given)")
     ap.add_argument("--base-npz", default="", help="Existing vocabulary/data to keep, e.g. phase2_wlasl300.npz")
-    ap.add_argument("--new-words", type=int, default=700, help="How many NEW words to add")
+    ap.add_argument("--new-words", type=int, default=700, help="How many NEW words to add (-1 = every word)")
+    ap.add_argument("--words-file", default="",
+                    help="glosses to add first, one per line (# comments ok), e.g. a list your Deaf collaborator picked")
     ap.add_argument("--min-train-videos", type=int, default=10, help="Skip words with fewer training videos")
     ap.add_argument("--frame-step", type=int, default=2, help="Use every Nth frame (2 = about 2x faster)")
     ap.add_argument("--workers", type=int, default=max(2, (os.cpu_count() or 4) - 2))
@@ -314,7 +321,11 @@ def main() -> None:
         base_l2i = json.loads(str(base["label2idx_json"][0]))
         print(f"[base] {len(base_l2i)} existing words from {args.base_npz}")
 
-    label2idx, mapping, stats = build_plan(splits, base_l2i, args.new_words, args.min_train_videos)
+    priority = []
+    if args.words_file:
+        lines = Path(args.words_file).read_text(encoding="utf-8").splitlines()
+        priority = [l.split("#")[0].strip() for l in lines if l.split("#")[0].strip()]
+    label2idx, mapping, stats = build_plan(splits, base_l2i, args.new_words, args.min_train_videos, priority)
     print("[plan] " + json.dumps(stats))
 
     vids = index_videos(root)

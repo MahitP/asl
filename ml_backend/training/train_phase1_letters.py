@@ -46,7 +46,6 @@ OUT_CKPT = CKPT_DIR / "letter_net_best.pt"
 METRICS_JSON = CKPT_DIR / "letter_net_metrics.json"
 
 WINDOW_SIZE = 16
-FEATURE_VERSION = 1  # set by --features; 2 adds the palm-frame dims from hand_features.py
 
 
 def _rotation(roll: float, yaw: float, pitch: float) -> np.ndarray:
@@ -95,12 +94,14 @@ class Phase1SequenceDataset(Dataset):
         augment: bool = True,
         dyn_repeat: int = 25,
         view: str = "full",
+        feature_version: int = 1,  # 2 adds the palm-frame dims from hand_features.py
     ):
         self.static_X = static_X
         self.static_y = static_y
         self.labels = labels
         self.augment = augment
         self.mild = view == "mild"
+        self.feature_version = feature_version  # an attribute, so DataLoader worker processes see it
 
         # Repeat dynamic clips in the epoch index so J & Z have strong representation
         self.dyn_X: List[np.ndarray] = []
@@ -138,7 +139,7 @@ class Phase1SequenceDataset(Dataset):
 
     def _make_static_seq(self, lm: np.ndarray) -> np.ndarray:
         if not self.augment:
-            f = extract_hand_frame_features(lm, prev_landmarks=None, feature_version=FEATURE_VERSION)
+            f = extract_hand_frame_features(lm, prev_landmarks=None, feature_version=self.feature_version)
             return np.repeat(f[None, :], WINDOW_SIZE, axis=0)
 
         lm = random_view(lm, mild=self.mild)
@@ -155,7 +156,7 @@ class Phase1SequenceDataset(Dataset):
         feats = []
         for t in range(WINDOW_SIZE):
             prev = seq_lms[t - 1] if t > 0 else None
-            feats.append(extract_hand_frame_features(seq_lms[t], prev_landmarks=prev, feature_version=FEATURE_VERSION))
+            feats.append(extract_hand_frame_features(seq_lms[t], prev_landmarks=prev, feature_version=self.feature_version))
         return np.stack(feats, axis=0)
 
     def _make_dynamic_seq(self, seq_lms: np.ndarray, label_str: str) -> np.ndarray:
@@ -173,7 +174,7 @@ class Phase1SequenceDataset(Dataset):
 
         return extract_hand_sequence_features(
             list(seq_lms), is_left_hand=False, target_len=WINDOW_SIZE, aspect_ratio=1.0,
-            feature_version=FEATURE_VERSION,
+            feature_version=self.feature_version,
         )
 
 
@@ -237,20 +238,20 @@ def main() -> None:
                         help="if set, write metrics to checkpoints/folds/letters_<tag>.json and leave the live checkpoint alone")
     parser.add_argument("--features", type=int, choices=[1, 2], default=1,
                         help="1: 84-dim features; 2: adds 11 palm-frame dims for M/N/S/T, R/U/V, K/P, G/Q")
+    parser.add_argument("--data", default=str(DATA_NPZ), help="phase1 npz bundle (from extract_phase1_letters.py)")
     args = parser.parse_args()
-    global FEATURE_VERSION
-    FEATURE_VERSION = args.features
-    static_dim, input_dim = hand_dims(FEATURE_VERSION)
+    static_dim, input_dim = hand_dims(args.features)
     test_pids = set(args.test_participants.split(","))
 
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
 
-    if not DATA_NPZ.exists():
-        raise FileNotFoundError(f"Run extract_phase1_letters.py first! Missing {DATA_NPZ}")
+    data_npz = Path(args.data)
+    if not data_npz.exists():
+        raise FileNotFoundError(f"Run extract_phase1_letters.py first! Missing {data_npz}")
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
-    bundle = np.load(DATA_NPZ, allow_pickle=True)
+    bundle = np.load(data_npz, allow_pickle=True)
     labels: List[str] = [str(x) for x in bundle["labels"].tolist()]
     if "NOTHING" not in labels or "static_train_pid" not in bundle:
         raise SystemExit("phase1_letters.npz is from an older extractor; re-run extract_phase1_letters.py")
@@ -280,10 +281,11 @@ def main() -> None:
     no_static = (np.zeros((0, 21, 3), dtype=np.float32), np.zeros((0,), dtype=np.int64))
     no_dyn = ([], np.zeros((0,), dtype=np.int64))
     train_ds = Phase1SequenceDataset(all_X[is_train], all_y[is_train], dyn_train_X, dyn_train_y,
-                                     labels=labels, augment=True, dyn_repeat=20, view=args.aug)
-    test_ds = Phase1SequenceDataset(all_X[is_test], all_y[is_test], *no_dyn, labels=labels, augment=False)
-    calib_ds = Phase1SequenceDataset(all_X[is_calib], all_y[is_calib], dyn_val_X, dyn_val_y, labels=labels, augment=False)
-    motion_ds = Phase1SequenceDataset(*no_static, dyn_val_X, dyn_val_y, labels=labels, augment=False)
+                                     labels=labels, augment=True, dyn_repeat=20, view=args.aug,
+                                     feature_version=args.features)
+    test_ds = Phase1SequenceDataset(all_X[is_test], all_y[is_test], *no_dyn, labels=labels, augment=False, feature_version=args.features)
+    calib_ds = Phase1SequenceDataset(all_X[is_calib], all_y[is_calib], dyn_val_X, dyn_val_y, labels=labels, augment=False, feature_version=args.features)
+    motion_ds = Phase1SequenceDataset(*no_static, dyn_val_X, dyn_val_y, labels=labels, augment=False, feature_version=args.features)
 
     print("Computing feature normalization statistics...")
     feat_mean, feat_std = compute_dataset_stats(train_ds)
@@ -375,7 +377,7 @@ def main() -> None:
         ckpt_path, metrics_path = CKPT_DIR / "folds" / f"letters_{args.tag}.pt", CKPT_DIR / "folds" / f"letters_{args.tag}.json"
     torch.save({
         "labels": labels,
-        "config": {"input_dim": input_dim, "static_dim": static_dim, "feature_version": FEATURE_VERSION, "hidden_dim": 256,
+        "config": {"input_dim": input_dim, "static_dim": static_dim, "feature_version": args.features, "hidden_dim": 256,
                    "window_size": WINDOW_SIZE, "temperature": temperature},
         "model_state": cpu_state_dict(model),
         "ema_state": cpu_state_dict(ema_model),

@@ -433,14 +433,22 @@ def step3_extract_mendeley_sign_alpha_set(
 
 
 def main() -> None:
-    OUT_NPZ.parent.mkdir(parents=True, exist_ok=True)
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--static-cap", type=int, default=200,
+                    help="SignAlphaSet static images per letter (it has 1,000; 0 = all)")
+    ap.add_argument("--out", default=str(OUT_NPZ))
+    args = ap.parse_args()
+    out_npz = Path(args.out)
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
     num_workers = min(6, max(2, (os.cpu_count() or 4) - 2))
     print(f"Starting Phase 1 extraction with {num_workers} MediaPipe worker processes...")
 
     with cf.ProcessPoolExecutor(max_workers=num_workers, initializer=_init_worker) as ex:
         hf_train, hf_test = step1_extract_hf_asl_hg(ex)
         mn_static, mn_dyn_train, mn_dyn_val = step3_extract_mendeley_sign_alpha_set(
-            ex, static_per_letter_cap=200
+            ex, static_per_letter_cap=args.static_cap or 10**9
         )
 
     # Pack static landmarks (N, 21, 3) + labels (N,)
@@ -468,7 +476,7 @@ def main() -> None:
     dyn_val_y = np.array([y for _, y in mn_dyn_val], dtype=np.int64)
 
     np.savez_compressed(
-        OUT_NPZ,
+        out_npz,
         labels=np.array(ALL_LABELS),
         static_train_X=static_train_X,
         static_train_y=static_train_y,
@@ -482,7 +490,7 @@ def main() -> None:
         dyn_val_X=dyn_val_X,
         dyn_val_y=dyn_val_y,
     )
-    print(f"\nSaved Phase 1 dataset bundle -> {OUT_NPZ}")
+    print(f"\nSaved Phase 1 dataset bundle -> {out_npz}")
     print(f"  Static Train: {static_train_X.shape}, Unseen/Holdout Test: {static_test_X.shape}")
     print(f"  Dynamic Train Sequences: {len(dyn_train_X)}, Dynamic Val Sequences: {len(dyn_val_X)}")
 

@@ -143,8 +143,19 @@ def classify_holistic_segment(
     max_frames: int,
     device: torch.device,
     cap: int = 192,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
-    """Class probabilities for one segment; long segments are averaged over half-overlapping windows."""
+    """Class probabilities for one segment; long segments are averaged over half-overlapping windows.
+    `temperature` comes from the checkpoint config (fitted on validation data, Guo et al. 2017)."""
+    logits = segment_window_logits(model, seg_tx67x7, max_frames, device, cap)
+    return torch.softmax(logits / temperature, dim=-1).mean(0)
+
+
+@torch.no_grad()
+def segment_window_logits(
+    model: SignGCNTransformer, seg_tx67x7: np.ndarray, max_frames: int, device: torch.device, cap: int = 192
+) -> torch.Tensor:
+    """(windows, classes) logits for one segment, one row per half-overlapping window."""
     x = preprocess_holistic_segment(seg_tx67x7, max_frames=max_frames, cap=cap)
     T = x.shape[0]
     stride = max(1, max_frames // 2)
@@ -159,7 +170,7 @@ def classify_holistic_segment(
         masks[i, : len(chunk)] = True
     xb = torch.from_numpy(windows).to(device)
     mb = torch.from_numpy(masks).to(device)
-    return torch.softmax(model(xb, mb), dim=-1).mean(0).cpu()
+    return model(xb, mb).float().cpu()
 
 
 MODEL_KEYS = ("graph_channels", "graph_reduction", "d_model", "n_heads", "num_layers", "dim_feedforward", "max_frames")

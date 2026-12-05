@@ -33,7 +33,7 @@ def predict_static(model: LoadedLetterModel, hands: np.ndarray) -> List[str]:
     """A still hand: one frame repeated across the window, as in training."""
     out = []
     for lm in hands:
-        f = extract_hand_frame_features(lm)
+        f = extract_hand_frame_features(lm, feature_version=model.feature_version)
         out.append(model.predict_sequence(np.repeat(f[None], model.window_size, axis=0))[0])
     return out
 
@@ -116,7 +116,7 @@ def main() -> None:
                 continue
             seq = extract_hand_sequence_features(list(clip[-model.window_size:] if label not in ("J", "Z") else clip),
                                                  is_left_hand=bool(left), target_len=model.window_size,
-                                                 aspect_ratio=float(aspect))
+                                                 aspect_ratio=float(aspect), feature_version=model.feature_version)
             true.append(str(label))
             pred.append(model.predict_sequence(seq)[0])
         results[f"webcam_{f.stem}"] = {**score(true, pred), "signer": str(r["signer_level"])}
