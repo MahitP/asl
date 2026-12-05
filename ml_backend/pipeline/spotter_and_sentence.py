@@ -1,12 +1,14 @@
 """
-Ported from `kokoc30/Sign2Text-ASL-English` (`backend/new_Inference.py`, lines 1570-2258)
-and adapted to the 67-node MediaPipe Holistic layout:
-  - `SignSpotter`: Wrist-motion hysteresis + raised-hand posture gating + phantom-hand spread filter
-  - `GlossBuffer`: Consecutive-duplicate-free gloss accumulator
-  - `SentenceBoundaryDetector`: Fires sentence translation after ~1.5s of hands at rest
-  - `AslOutputValidator`: Strict anti-hallucination guard for LLM gloss-to-English output
-  - `AslFallbackNormalizer`: Deterministic offline ASL gloss -> English normalizer
-  - `OllamaTranslator`: Non-blocking local Ollama LLM translator with auto-model discovery
+Live word pipeline for the 67-node Holistic stream:
+  - `SignSpotter`: cuts the stream into one-sign segments from hand motion
+  - `GlossBuffer`: glosses for the sentence in progress + finished sentences
+  - `SentenceBoundaryDetector`: decides when a sentence is over (hands at rest)
+  - `AslOutputValidator`: rejects LLM English that adds meaning the glosses don't have
+  - `AslFallbackNormalizer`: rule-based gloss -> English when the LLM is unavailable
+  - `OllamaTranslator`: local Ollama LLM gloss -> English with validation + fallback
+
+The overall spotter -> gloss buffer -> LLM design follows `kokoc30/Sign2Text-ASL-English`;
+the classes here are SignASL's own implementation.
 """
 
 from __future__ import annotations
@@ -53,231 +55,157 @@ PREFERRED_OLLAMA_MODELS = (
 
 
 class SignSpotter:
-    """Detects isolated/continuous word sign boundaries from 67-node Holistic features."""
+    """Cuts the live frame stream into one-sign segments using wrist motion (hysteresis).
 
-    IDLE = "idle"
-    SIGNING = "signing"
-    COOLDOWN = "cooldown"
-    MANUAL = "manual"
+    Starts when the average wrist speed over the last few frames rises above
+    `start_speed` while a plausible hand is raised; stops after `stop_patience`
+    slow or hands-down frames, or at `max_frames`. The `lead_in` frames before the
+    start are kept so the onset isn't clipped. Speeds are in image-width units/frame.
+    Phase 5 of the plan replaces this with a learned per-frame segmenter.
+    """
+
+    IDLE, SIGNING, COOLDOWN = "idle", "signing", "cooldown"
 
     def __init__(
         self,
-        start_threshold: float = 0.007,
-        stop_threshold: float = 0.003,
+        start_speed: float = 0.007,
+        stop_speed: float = 0.003,
         stop_patience: int = 5,
-        min_sign_frames: int = 8,
-        max_sign_frames: int = 72,
-        pre_frames: int = 4,
-        cooldown_frames: int = 10,
-        disp_window: int = 5,
-        min_hand_kpts: int = 8,
+        min_frames: int = 8,
+        max_frames: int = 72,
+        lead_in: int = 4,
+        cooldown: int = 10,
+        speed_window: int = 5,
+        min_hand_points: int = 8,
     ):
-        self.start_threshold = float(start_threshold)
-        self.stop_threshold = float(stop_threshold)
-        self.stop_patience = int(stop_patience)
-        self.min_sign_frames = int(min_sign_frames)
-        self.max_sign_frames = int(max_sign_frames)
-        self.pre_frames = int(pre_frames)
-        self.cooldown_frames = int(cooldown_frames)
-        self.disp_window = int(disp_window)
-        self.min_hand_kpts = int(min_hand_kpts)
-
-        self._disp_hist: deque = deque(maxlen=self.disp_window)
-        self._recent_feat: deque = deque(maxlen=self.pre_frames + 1)
-        self._feat_buf: List[np.ndarray] = []
+        self.start_speed, self.stop_speed = start_speed, stop_speed
+        self.stop_patience, self.min_frames, self.max_frames = stop_patience, min_frames, max_frames
+        self.lead_in, self.cooldown, self.speed_window = lead_in, cooldown, speed_window
+        self.min_hand_points = min_hand_points
         self.reset()
 
     def reset(self) -> None:
         self.state = self.IDLE
-        self._feat_buf.clear()
-        self._low_count = 0
-        self._cd_count = 0
-        self._recent_feat.clear()
-        self._disp_hist.clear()
-        self._prev_wrist: Optional[np.ndarray] = None
+        self._frames: List[np.ndarray] = []
+        self._lead: deque = deque(maxlen=self.lead_in + 1)
+        self._speeds: deque = deque(maxlen=self.speed_window)
+        self._last_wrists: Optional[np.ndarray] = None
+        self._slow = 0
+        self._cool = 0
         self.dbg_motion = 0.0
         self.dbg_hands_raised = False
         self.dbg_hands_visible = False
 
-    def _wrist_xy(self, feat: np.ndarray) -> np.ndarray:
-        return np.array(
-            [feat[WRIST_L, 0], feat[WRIST_L, 1], feat[WRIST_R, 0], feat[WRIST_R, 1]],
-            dtype=np.float32,
-        )
+    def _wrist_speed(self, feat: np.ndarray) -> float:
+        wrists = feat[[WRIST_L, WRIST_R]]
+        ok = wrists[:, 2] >= WRIST_CONF_THRESH
+        speed = 0.0
+        if self._last_wrists is not None and ok.any():
+            speed = float(np.linalg.norm(wrists[ok, :2] - self._last_wrists[ok], axis=1).max())
+        self._last_wrists = wrists[:, :2].copy()
+        return speed
 
-    def _motion(self) -> float:
-        return float(np.mean(list(self._disp_hist))) if len(self._disp_hist) >= 2 else 0.0
+    @staticmethod
+    def _waist_y(feat: np.ndarray) -> float:
+        if feat[SHOULDER_L, 2] < CONF_THRESH or feat[SHOULDER_R, 2] < CONF_THRESH:
+            return 0.88
+        shoulders = (feat[SHOULDER_L, 1] + feat[SHOULDER_R, 1]) / 2.0
+        hips = [feat[h, 1] for h in (HIP_L, HIP_R) if feat[h, 2] >= CONF_THRESH]
+        return (shoulders + float(np.mean(hips))) / 2.0 if hips else min(0.92, shoulders + 0.25)
 
-    def _hands_raised(self, feat: np.ndarray) -> bool:
-        sh_ok = feat[SHOULDER_L, 2] >= CONF_THRESH and feat[SHOULDER_R, 2] >= CONF_THRESH
-        if sh_ok:
-            sh_y = (feat[SHOULDER_L, 1] + feat[SHOULDER_R, 1]) / 2.0
-            hp_ok = feat[HIP_L, 2] >= CONF_THRESH or feat[HIP_R, 2] >= CONF_THRESH
-            if hp_ok:
-                hp_y = (feat[HIP_L, 1] + feat[HIP_R, 1]) / 2.0
-                mid = (sh_y + hp_y) / 2.0
-            else:
-                mid = min(0.92, sh_y + 0.25)
-        else:
-            mid = 0.88
-
-        return (feat[WRIST_L, 2] >= WRIST_CONF_THRESH and feat[WRIST_L, 1] < mid) or (
-            feat[WRIST_R, 2] >= WRIST_CONF_THRESH and feat[WRIST_R, 1] < mid
-        )
-
-    def _hand_is_real(self, feat: np.ndarray, hand_idx: List[int]) -> bool:
-        xs, ys = [], []
-        for i in hand_idx:
-            if feat[i, 2] >= HAND_CONF_THRESH:
-                xs.append(float(feat[i, 0]))
-                ys.append(float(feat[i, 1]))
-        if len(xs) < self.min_hand_kpts:
+    def _plausible_hand(self, feat: np.ndarray, joints: List[int]) -> bool:
+        pts = feat[joints]
+        pts = pts[pts[:, 2] >= HAND_CONF_THRESH, :2]
+        if len(pts) < self.min_hand_points:
             return False
-        if (max(xs) - min(xs)) > HAND_MAX_SPREAD_X or (max(ys) - min(ys)) > HAND_MAX_SPREAD_Y:
-            return False
-        return True
-
-    def _hands_visible(self, feat: np.ndarray) -> bool:
-        return self._hand_is_real(feat, HAND_L) or self._hand_is_real(feat, HAND_R)
-
-    def _posture_ok(self, feat: np.ndarray) -> bool:
-        r = self._hands_raised(feat)
-        v = self._hands_visible(feat)
-        self.dbg_hands_raised = r
-        self.dbg_hands_visible = v
-        return r and v
-
-    def manual_toggle(self) -> Optional[np.ndarray]:
-        if self.state == self.MANUAL:
-            return self._finalize()
-        self._feat_buf = list(self._recent_feat)
-        self.state = self.MANUAL
-        return None
+        width, height = pts.max(0) - pts.min(0)
+        return width <= HAND_MAX_SPREAD_X and height <= HAND_MAX_SPREAD_Y  # bigger = phantom hand
 
     def update(self, feat: np.ndarray) -> Optional[np.ndarray]:
-        w = self._wrist_xy(feat)
-        self._recent_feat.append(feat.copy())
-
-        if self._prev_wrist is not None:
-            lw_conf = feat[WRIST_L, 2]
-            rw_conf = feat[WRIST_R, 2]
-            if lw_conf >= WRIST_CONF_THRESH or rw_conf >= WRIST_CONF_THRESH:
-                diffs = []
-                if lw_conf >= WRIST_CONF_THRESH:
-                    diffs.append(np.linalg.norm(w[0:2] - self._prev_wrist[0:2]))
-                if rw_conf >= WRIST_CONF_THRESH:
-                    diffs.append(np.linalg.norm(w[2:4] - self._prev_wrist[2:4]))
-                self._disp_hist.append(float(max(diffs)))
-            else:
-                self._disp_hist.append(0.0)
-        self._prev_wrist = w.copy()
-
-        motion = self._motion()
-        self.dbg_motion = motion
-        posture = self._posture_ok(feat)
-
-        if self.state == self.MANUAL:
-            self._feat_buf.append(feat.copy())
-            if len(self._feat_buf) >= 240:
-                return self._finalize()
-            return None
+        """Feed one (67, 7) frame. Returns a (T, 67, 7) segment when a sign ends."""
+        self._lead.append(feat.copy())
+        self._speeds.append(self._wrist_speed(feat))
+        motion = float(np.mean(self._speeds))
+        waist = self._waist_y(feat)
+        raised = any(feat[w, 2] >= WRIST_CONF_THRESH and feat[w, 1] < waist for w in (WRIST_L, WRIST_R))
+        visible = self._plausible_hand(feat, HAND_L) or self._plausible_hand(feat, HAND_R)
+        self.dbg_motion, self.dbg_hands_raised, self.dbg_hands_visible = motion, raised, visible
 
         if self.state == self.COOLDOWN:
-            self._cd_count -= 1
-            if self._cd_count <= 0:
+            self._cool -= 1
+            if self._cool <= 0:
                 self.state = self.IDLE
             return None
-
         if self.state == self.IDLE:
-            if motion >= self.start_threshold and posture:
-                self._feat_buf = list(self._recent_feat)
-                self._low_count = 0
+            if raised and visible and motion >= self.start_speed:
+                self._frames = list(self._lead)
+                self._slow = 0
                 self.state = self.SIGNING
             return None
 
-        if self.state == self.SIGNING:
-            self._feat_buf.append(feat.copy())
-            if len(self._feat_buf) >= self.max_sign_frames:
-                return self._finalize()
-            if motion < self.stop_threshold or not posture:
-                self._low_count += 1
-                if self._low_count >= self.stop_patience:
-                    return self._finalize()
-            else:
-                self._low_count = 0
-            return None
-
+        self._frames.append(feat.copy())
+        self._slow = self._slow + 1 if (motion < self.stop_speed or not (raised and visible)) else 0
+        if self._slow >= self.stop_patience or len(self._frames) >= self.max_frames:
+            return self.finish()
         return None
 
-    def _finalize(self) -> Optional[np.ndarray]:
-        seg = np.stack(self._feat_buf, axis=0) if self._feat_buf else None
-        self._feat_buf.clear()
-        self._low_count = 0
-        self._cd_count = self.cooldown_frames
+    def finish(self) -> Optional[np.ndarray]:
+        """End the current sign now (also used for manual flush). None if too short."""
+        seg = np.stack(self._frames) if len(self._frames) >= self.min_frames else None
+        self._frames = []
+        self._slow = 0
+        self._cool = self.cooldown
         self.state = self.COOLDOWN
-        if seg is not None and seg.shape[0] >= self.min_sign_frames:
-            return seg
-        return None
+        return seg
 
 
 class GlossBuffer:
-    """Accumulates recognized ASL gloss tokens with consecutive deduplication."""
+    """Glosses for the sentence in progress (no immediate repeats) + finished sentences."""
 
     def __init__(self):
-        self._buffer: List[str] = []
-        self._all_sentences: List[str] = []
-        self._last_add_time: float = 0.0
-        self._active: bool = False
+        self.clear()
 
-    def add(self, label: str, confidence: float) -> bool:
-        label_upper = label.strip().upper()
-        if not label_upper:
+    def clear(self) -> None:
+        self._tokens: List[str] = []
+        self._sentences: List[str] = []
+
+    def add(self, label: str, confidence: float = 1.0) -> bool:
+        token = label.strip().upper()
+        if not token or self._tokens[-1:] == [token]:
             return False
-        if self._buffer and self._buffer[-1] == label_upper:
-            return False
-        self._buffer.append(label_upper)
-        self._last_add_time = time.time()
-        self._active = True
+        self._tokens.append(token)
         return True
 
-    @property
-    def current_gloss(self) -> List[str]:
-        return list(self._buffer)
-
-    @property
-    def current_gloss_str(self) -> str:
-        return " ".join(self._buffer)
-
-    @property
-    def is_active(self) -> bool:
-        return self._active
-
-    @property
-    def size(self) -> int:
-        return len(self._buffer)
-
     def flush(self) -> List[str]:
-        tokens = list(self._buffer)
-        self._buffer.clear()
-        self._active = False
+        tokens, self._tokens = self._tokens, []
         return tokens
 
     def add_translation(self, english: str) -> None:
-        self._all_sentences.append(english)
+        self._sentences.append(english)
+
+    @property
+    def current_gloss(self) -> List[str]:
+        return list(self._tokens)
+
+    @property
+    def current_gloss_str(self) -> str:
+        return " ".join(self._tokens)
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self._tokens)
+
+    @property
+    def size(self) -> int:
+        return len(self._tokens)
 
     @property
     def translations(self) -> List[str]:
-        return list(self._all_sentences)
-
-    def clear(self) -> None:
-        self._buffer.clear()
-        self._all_sentences.clear()
-        self._active = False
-        self._last_add_time = 0.0
+        return list(self._sentences)
 
 
 class SentenceBoundaryDetector:
-    """Fires a sentence boundary after hands rest following active signing."""
+    """Reports "sentence over" once hands rest for `rest_frames_threshold` frames after a sign."""
 
     def __init__(
         self,
@@ -285,98 +213,80 @@ class SentenceBoundaryDetector:
         min_signs: int = SENTENCE_MIN_SIGNS,
         motion_threshold: float = 0.004,
     ):
-        self.rest_frames_threshold = int(rest_frames_threshold)
-        self.min_signs = int(min_signs)
-        self.motion_threshold = float(motion_threshold)
+        self.rest_frames_threshold = rest_frames_threshold
+        self.min_signs = min_signs
+        self.motion_threshold = motion_threshold
         self.reset()
 
     def reset(self) -> None:
-        self._rest_count = 0
-        self._signing_detected = False
+        self._armed = False
+        self._rest = 0
 
     def notify_sign_added(self) -> None:
-        self._signing_detected = True
-        self._rest_count = 0
+        self._armed = True
+        self._rest = 0
 
     def update(self, hands_raised: bool, motion: float, gloss_size: int) -> bool:
-        if not self._signing_detected or gloss_size < self.min_signs:
+        if not self._armed or gloss_size < self.min_signs:
             return False
-        at_rest = (not hands_raised) or (motion < self.motion_threshold)
-        if at_rest:
-            self._rest_count += 1
-        else:
-            self._rest_count = 0
-        if self._rest_count >= self.rest_frames_threshold:
-            self._rest_count = 0
-            self._signing_detected = False
-            return True
-        return False
+        resting = not hands_raised or motion < self.motion_threshold
+        self._rest = self._rest + 1 if resting else 0
+        if self._rest < self.rest_frames_threshold:
+            return False
+        self.reset()
+        return True
 
 
 class AslOutputValidator:
-    """Strict anti-hallucination validator ported from Sign2Text."""
+    """Rejects LLM English that adds meaning the glosses don't contain.
 
-    _QUESTION_SIGNS: ClassVar[frozenset] = frozenset(
-        {"HOW", "WHAT", "WHERE", "WHO", "WHY", "WHEN", "WHATFOR"}
+    Every content word must trace back to a gloss (same word or a shared 4-letter
+    stem); only function words may be added. Also: one sentence, bounded length,
+    and a WH-gloss must produce a question.
+    """
+
+    FUNCTION_WORDS: ClassVar[frozenset] = frozenset(
+        "a an the is are am was were be been do does did can will would to of and in on at "
+        "for not with about have has had i you he she it we they my your his her its our "
+        "their me him us them that this please what where how who why when".split()
     )
-    _CONTRACTIONS: ClassVar[Dict[str, List[str]]] = {
-        "i'm": ["i", "am"], "i've": ["i", "have"], "i'll": ["i", "will"],
-        "i'd": ["i", "would"], "you're": ["you", "are"], "you've": ["you", "have"],
-        "you'll": ["you", "will"], "he's": ["he", "is"], "she's": ["she", "is"],
-        "it's": ["it", "is"], "we're": ["we", "are"], "we've": ["we", "have"],
-        "they're": ["they", "are"], "that's": ["that", "is"], "can't": ["can", "not"],
-        "won't": ["will", "not"], "don't": ["do", "not"], "doesn't": ["does", "not"],
-        "didn't": ["did", "not"], "isn't": ["is", "not"], "aren't": ["are", "not"],
-    }
+    WH_GLOSSES: ClassVar[frozenset] = frozenset({"HOW", "WHAT", "WHERE", "WHO", "WHY", "WHEN", "WHATFOR"})
 
-    def __init__(self):
-        self._helper_words = frozenset({
-            "is", "are", "am", "was", "were", "be", "been",
-            "the", "a", "an", "do", "does", "did", "can", "will", "would",
-            "what", "where", "how", "who", "why", "when",
-            "to", "of", "and", "in", "on", "at", "for", "not", "with", "about",
-            "have", "has", "had",
-            "i", "you", "he", "she", "it", "we", "they",
-            "my", "your", "his", "her", "its", "our", "their",
-            "me", "him", "us", "them", "that", "this", "please",
-        })
+    @staticmethod
+    def _expand(word: str) -> List[str]:
+        """Split a contraction into words: don't -> do not, I'm -> i (+ 'm is a helper)."""
+        if "'" not in word:
+            return [word]
+        head, tail = word.split("'", 1)
+        if tail == "t":  # n't
+            return ["will" if head == "won" else ("can" if head == "can" else head[:-1]), "not"]
+        return [head]
+
+    @staticmethod
+    def _traces(word: str, sources: set) -> bool:
+        return word in sources or any(
+            (len(src) >= 3 and (src.startswith(word[:4]) or word.startswith(src[:4])))
+            or (len(src) >= 2 and word.startswith(src) and len(word) - len(src) <= 3)  # go -> going
+            for src in sources
+        )
 
     def validate(self, gloss_str: str, output_text: str) -> Tuple[bool, str]:
-        if not output_text or not output_text.strip():
+        text = (output_text or "").strip()
+        if not text:
             return False, "empty output"
-
-        gloss_tokens = [t.upper() for t in gloss_str.split() if t.strip()]
-        output_words = output_text.strip().split()
-
-        if len(output_words) > max(14, len(gloss_tokens) + 5):
-            return False, "output too expanded"
-
-        punct_count = len(re.findall(r"[.!?]", output_text))
-        if punct_count > 1:
-            return False, "multiple sentences"
-
-        if any(t in self._QUESTION_SIGNS for t in gloss_tokens) and not output_text.strip().endswith("?"):
-            return False, "missing question mark"
-
-        input_lookup = set()
-        for tok in gloss_tokens:
-            for part in tok.lower().replace("_", " ").replace("-", " ").split():
-                input_lookup.add(part)
-
-        for raw_word in output_words:
-            base = re.sub(r"[^a-z']+", "", raw_word.lower())
-            for word in self._CONTRACTIONS.get(base, [base]):
-                if not word or word in self._helper_words or word in input_lookup:
-                    continue
-                pfx = word[:4] if len(word) >= 4 else word
-                if any(
-                    tok == pfx or tok.startswith(pfx) or pfx in tok
-                    for tok in input_lookup
-                    if len(tok) >= 3
-                ):
-                    continue
-                return False, f"invented word '{word}'"
-
+        glosses = gloss_str.upper().split()
+        words = re.findall(r"[a-z]+(?:'[a-z]+)?", text.lower())
+        if len(words) > max(14, len(glosses) + 5):
+            return False, "output too long"
+        if len(re.findall(r"[.!?]", text)) > 1:
+            return False, "more than one sentence"
+        if self.WH_GLOSSES & set(glosses) and not text.endswith("?"):
+            return False, "question sign but no question mark"
+        sources = {part for g in glosses for part in re.split(r"[_\-]", g.lower()) if part}
+        for word in words:
+            for piece in self._expand(word):
+                if piece and piece not in self.FUNCTION_WORDS and not self._traces(piece, sources):
+                    return False, f"invented word '{piece}'"
         return True, "ok"
 
 
@@ -430,30 +340,20 @@ class AslFallbackNormalizer:
         return s
 
 
-OLLAMA_SYSTEM_PROMPT = """You are a strict ASL gloss-to-English sentence normalizer. Do not act as a chatbot.
-INPUT: Uppercase ASL gloss tokens representing individual signs (e.g. "ME HUNGRY" or "YOUR NAME WHAT").
-OUTPUT: Respond ONLY with JSON: {"normalized_text": "Your single natural grammatical English sentence."}
-Rules:
-1. Convert ASL gloss grammar into natural English grammar using ONLY the meaning of the input words. Do NOT invent unrelated objects or facts.
-2. One short sentence maximum, properly capitalized and punctuated.
-3. If input has HOW, WHAT, WHERE, WHO, WHY, or WHEN, output MUST end with "?".
-4. Allowed grammar helpers: is, are, am, the, a, an, do, to, and, I, you, my, your.
+OLLAMA_SYSTEM_PROMPT = """Rewrite ASL glosses as one natural English sentence.
 
-EXAMPLES:
-Input: ME HUNGRY
-Output: {"normalized_text": "I am hungry."}
+The user message is a list of uppercase glosses, one per recognized sign, in ASL order
+(ASL often puts the topic or time first and question words last). Reply with JSON only:
+{"normalized_text": "<sentence>"}
 
-Input: ME HUNGRY WANT EAT
-Output: {"normalized_text": "I am hungry and want to eat."}
+- Use only the meaning of the glosses. You may add small grammar words (is, the, to, a, do), never new content.
+- Exactly one sentence, capitalized and punctuated.
+- WHO, WHAT, WHERE, WHEN, WHY or HOW means the sentence is a question ending in "?".
 
-Input: HOW YOU
-Output: {"normalized_text": "How are you?"}
-
-Input: YOUR NAME WHAT
-Output: {"normalized_text": "What is your name?"}
-
-Input: WHERE BATHROOM
-Output: {"normalized_text": "Where is the bathroom?"}"""
+ME TIRED -> {"normalized_text": "I am tired."}
+STORE ME GO -> {"normalized_text": "I am going to the store."}
+NAME YOU WHAT -> {"normalized_text": "What is your name?"}
+BATHROOM WHERE -> {"normalized_text": "Where is the bathroom?"}"""
 
 
 class OllamaTranslator:
@@ -560,3 +460,44 @@ class OllamaTranslator:
         if len(raw) < 120 and not raw.lstrip().startswith("{"):
             return raw.strip()
         return self._fallback.normalize(gloss_tokens)
+
+
+if __name__ == "__main__":
+    # Self-check: python -m ml_backend.pipeline.spotter_and_sentence
+    from ml_backend.features.holistic_features import FEAT_DIM, NUM_KPTS
+
+    v = AslOutputValidator()
+    for gloss, english, expected in [
+        ("ME HUNGRY", "I am hungry.", True),
+        ("YOUR NAME WHAT", "What is your name?", True),
+        ("ME GO STORE", "I am going to the store.", True),
+        ("ME NOT LIKE", "I don't like it.", True),
+        ("ME HUNGRY", "I am hungry and want pizza.", False),  # invented content
+        ("WHERE BATHROOM", "Where is the bathroom.", False),  # question without ?
+        ("ME FINE", "I'm fine. Thanks!", False),  # two sentences
+    ]:
+        ok, why = v.validate(gloss, english)
+        assert ok == expected, (gloss, english, why)
+
+    buf = GlossBuffer()
+    assert buf.add("hello") and not buf.add("HELLO") and buf.add("you")
+    assert buf.flush() == ["HELLO", "YOU"] and not buf.is_active
+
+    det = SentenceBoundaryDetector(rest_frames_threshold=3)
+    det.notify_sign_added()
+    assert [det.update(False, 0.0, 1) for _ in range(3)] == [False, False, True]
+
+    def frame(x: float) -> np.ndarray:  # body facing camera, right hand raised at height 0.4
+        f = np.zeros((NUM_KPTS, FEAT_DIM), np.float32)
+        f[SHOULDER_L, :3], f[SHOULDER_R, :3] = (0.4, 0.5, 1), (0.6, 0.5, 1)
+        f[HIP_L, :3], f[HIP_R, :3] = (0.42, 0.9, 1), (0.58, 0.9, 1)
+        f[WRIST_R, :3] = (x, 0.4, 1)
+        for i, j in enumerate(HAND_R):
+            f[j, :3] = (x + 0.005 * i, 0.35, 1)
+        return f
+
+    spotter = SignSpotter()
+    still, moving = [0.5] * 10, [0.5 + 0.02 * i for i in range(20)]
+    segments = [s for s in (spotter.update(frame(x)) for x in still + moving + [0.9] * 20) if s is not None]
+    assert len(segments) == 1 and segments[0].shape[1:] == (NUM_KPTS, FEAT_DIM), [s.shape for s in segments]
+    print("ok")

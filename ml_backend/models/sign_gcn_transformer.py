@@ -1,283 +1,139 @@
 """
-`SignGCNTransformer` (CTR-GCN + Conv1d Temporal Stem + Pre-Norm Transformer).
+Word-level sign classifier: graph convolution over the 67-node Holistic skeleton
+for each frame, then a transformer over time.
 
-Ported from `kokoc30/Sign2Text-ASL-English` (`backend/new_Inference.py`, lines 1041-1365
-& 1521-1563) and adapted to the 67-node MediaPipe Holistic skeleton graph.
+Written for SignASL from the papers (not from another codebase):
+  - CTR-GCN: Chen et al., "Channel-wise Topology Refinement Graph Convolution for
+    Skeleton-Based Action Recognition", ICCV 2021 (arXiv:2107.12213), eqs. 2-5.
+  - Graph partitions: Yan et al., ST-GCN, AAAI 2018 (arXiv:1801.07455).
+  - Depthwise temporal conv before attention follows the public write-ups of the
+    2023 Kaggle "Isolated Sign Language Recognition" winners.
+
+Input to `SignGCNTransformer.forward`: x (B, T, 67*7) from `preprocess_holistic_segment`
+and a bool mask (B, T) that is True for real frames.
 """
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from ml_backend.features.holistic_features import (
     FEAT_DIM,
     FLAT_DIM,
     NUM_KPTS,
-    build_adjacency_67,
-    build_adjacency_subsets_67,
+    graph_partitions_67,
     preprocess_holistic_segment,
 )
 
 
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model: int, max_len: int = 5000):
+def _masked_time_mean(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x (B, C, T, V), w (B, 1, T, 1) -> (B, C, V)."""
+    return (x * w).sum(2) / w.sum(2).clamp(min=1.0)
+
+
+class TopologyRefinedConv(nn.Module):
+    """One channel-wise topology-refined graph conv for one adjacency partition.
+
+    Shared topology A (V, V) plus a per-sample, per-channel correction built from
+    pairwise differences of two cheap joint embeddings (paper eq. 3-4).
+    """
+
+    def __init__(self, c_in: int, c_out: int, reduction: int = 8):
         super().__init__()
-        pe = torch.zeros(max_len, d_model)
-        pos = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
-        div = torch.exp(
-            torch.arange(0, d_model, 2, dtype=torch.float32)
-            * (-math.log(10000.0) / d_model)
-        )
-        pe[:, 0::2] = torch.sin(pos * div)
-        pe[:, 1::2] = torch.cos(pos * div)
-        self.register_buffer("pe", pe.unsqueeze(0))
+        mid = max(4, c_in // reduction)
+        self.embed_a = nn.Conv2d(c_in, mid, 1)
+        self.embed_b = nn.Conv2d(c_in, mid, 1)
+        self.to_channels = nn.Conv2d(mid, c_out, 1)
+        self.value = nn.Conv2d(c_in, c_out, 1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        T = x.size(1)
-        if T > self.pe.size(1):
-            x = x[:, : self.pe.size(1)]
-            T = self.pe.size(1)
-        return x + self.pe[:, :T]
+    def forward(self, x: torch.Tensor, A: torch.Tensor, alpha: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        a = _masked_time_mean(self.embed_a(x), w)  # (B, mid, V)
+        b = _masked_time_mean(self.embed_b(x), w)
+        pair = torch.tanh(a.unsqueeze(-1) - b.unsqueeze(-2))  # (B, mid, V, V)
+        topology = A + alpha * self.to_channels(pair)  # (B, c_out, V, V)
+        return self.value(x) @ topology.transpose(-1, -2)  # (B,C,T,V) x (B,C,V,V) -> (B,C,T,V)
 
 
-class CTRGC(nn.Module):
-    """Channel-wise Topology Refinement Graph Convolution (ICCV 2021)."""
+class GraphBlock(nn.Module):
+    """Sum of refined graph convs over all partitions + BN + residual + ReLU."""
 
-    def __init__(self, in_channels: int, out_channels: int, rel_reduction: int = 8):
+    def __init__(self, c_in: int, c_out: int, partitions: torch.Tensor, reduction: int, dropout: float):
         super().__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.rel_channels = max(1, in_channels // rel_reduction)
-
-        self.fc_q = nn.Linear(in_channels, self.rel_channels, bias=False)
-        self.fc_k = nn.Linear(in_channels, self.rel_channels, bias=False)
-        self.fc_v = nn.Linear(in_channels, out_channels, bias=True)
-        self.fc_rel = nn.Linear(self.rel_channels, out_channels, bias=False)
+        self.register_buffer("partitions", partitions)
+        self.convs = nn.ModuleList(TopologyRefinedConv(c_in, c_out, reduction) for _ in range(partitions.shape[0]))
         self.alpha = nn.Parameter(torch.zeros(1))
+        self.norm = nn.BatchNorm2d(c_out)
+        self.skip = nn.Identity() if c_in == c_out else nn.Sequential(nn.Conv2d(c_in, c_out, 1), nn.BatchNorm2d(c_out))
+        self.drop = nn.Dropout(dropout)
 
-        nn.init.normal_(self.fc_q.weight, std=0.01)
-        nn.init.normal_(self.fc_k.weight, std=0.01)
-        nn.init.normal_(self.fc_rel.weight, std=0.01)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        A: torch.Tensor,
-        B: Optional[int] = None,
-        T: Optional[int] = None,
-        mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        N, K, C = x.shape
-        if B is not None and T is not None and T > 1:
-            x_bt = x.view(B, T, K, C)
-            if mask is not None:
-                m = mask.unsqueeze(-1).unsqueeze(-1).float()
-                x_avg = (x_bt * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
-            else:
-                x_avg = x_bt.mean(dim=1)
-        else:
-            x_avg = x
-            B = N
-            T = 1
-
-        q = torch.tanh(self.fc_q(x_avg))
-        k = torch.tanh(self.fc_k(x_avg))
-        corr = torch.tanh(q.unsqueeze(2) - k.unsqueeze(1))
-        Q = self.fc_rel(corr)
-        A_refined = A.unsqueeze(0).unsqueeze(-1) + self.alpha * Q
-        v = self.fc_v(x)
-
-        if T > 1:
-            v_bt = v.view(B, T, K, self.out_channels)
-            out = torch.einsum("bijc,btjc->btic", A_refined, v_bt)
-            return out.reshape(N, K, self.out_channels)
-        return torch.einsum("bijc,bjc->bic", A_refined, v)
+    def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        y = sum(conv(x, self.partitions[k], self.alpha, w) for k, conv in enumerate(self.convs))
+        return self.drop(torch.relu(self.norm(y) + self.skip(x)))
 
 
-class CTRSpatialGCN(nn.Module):
-    """Multi-layer CTR-GCN with 3-subset skeletal adjacency decomposition."""
+class TemporalConv(nn.Module):
+    """Depthwise conv over time + pointwise mix, with a residual connection."""
 
-    def __init__(
-        self,
-        in_channels: int = FEAT_DIM,
-        channels: Optional[List[int]] = None,
-        rel_reduction: int = 8,
-        num_subsets: int = 3,
-        num_joints: int = NUM_KPTS,
-        dropout: float = 0.1,
-    ):
+    def __init__(self, dim: int, kernel: int = 5, dropout: float = 0.1):
         super().__init__()
-        if channels is None:
-            channels = [in_channels, 64, 64, in_channels]
+        self.depthwise = nn.Conv1d(dim, dim, kernel, padding=kernel // 2, groups=dim)
+        self.pointwise = nn.Linear(dim, dim)
+        self.norm = nn.LayerNorm(dim)
+        self.drop = nn.Dropout(dropout)
 
-        self.num_joints = num_joints
-        self.num_layers = len(channels) - 1
-        self.channels = channels
-
-        A_subsets = build_adjacency_subsets_67(num_subsets)
-        self.register_buffer("A", torch.from_numpy(A_subsets))
-        self.num_subsets = A_subsets.shape[0]
-
-        self.layers = nn.ModuleList()
-        self.bns = nn.ModuleList()
-        self.residuals = nn.ModuleList()
-
-        for i in range(self.num_layers):
-            c_in, c_out = channels[i], channels[i + 1]
-            self.layers.append(
-                nn.ModuleList(
-                    [CTRGC(c_in, c_out, rel_reduction) for _ in range(self.num_subsets)]
-                )
-            )
-            self.bns.append(nn.BatchNorm1d(num_joints))
-            if c_in != c_out:
-                self.residuals.append(
-                    nn.Sequential(
-                        nn.Linear(c_in, c_out, bias=False),
-                        nn.BatchNorm1d(num_joints),
-                    )
-                )
-            else:
-                self.residuals.append(nn.Identity())
-
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        B: Optional[int] = None,
-        T: Optional[int] = None,
-        mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        for i, (ctrgc_list, bn, res) in enumerate(
-            zip(self.layers, self.bns, self.residuals)
-        ):
-            residual = res(x)
-            y = None
-            for s, ctrgc in enumerate(ctrgc_list):
-                ys = ctrgc(x, self.A[s], B=B, T=T, mask=mask)
-                y = ys if y is None else y + ys
-            y = bn(y)
-            y = F.relu(y + residual)
-            if i < self.num_layers - 1:
-                y = self.dropout(y)
-            x = y
-        return x
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        h = self.depthwise((x * mask.unsqueeze(-1)).transpose(1, 2)).transpose(1, 2)
+        return x + self.drop(self.pointwise(torch.nn.functional.gelu(self.norm(h))))
 
 
 class SignGCNTransformer(nn.Module):
-    """
-    CTR-GCN + Conv1d Stem + Pre-Norm Transformer Encoder with CLS Pooling.
-    Adapted from Sign2Text to 67-node MediaPipe Holistic (`FLAT_DIM = 469`).
-    """
-
     def __init__(
         self,
-        input_dim: int = FLAT_DIM,
-        num_classes: int = 100,
-        d_model: int = 256,
-        n_heads: int = 8,
-        num_layers: int = 4,
-        dim_feedforward: int = 768,
-        dropout: float = 0.30,
-        input_dropout: float = 0.20,
-        max_len: int = 96,
-        pooling: str = "cls",
-        use_gcn: bool = True,
-        gcn_hidden: int = 64,
-        gcn_dropout: float = 0.1,
-        use_ctr_gcn: bool = True,
-        ctr_gcn_channels: Optional[List[int]] = None,
-        ctr_rel_reduction: int = 8,
-        ctr_num_subsets: int = 3,
-        num_kpts: int = NUM_KPTS,
-        feat_dim: int = FEAT_DIM,
+        num_classes: int,
+        graph_channels: Tuple[int, ...] = (FEAT_DIM, 48, 48, 8),
+        graph_reduction: int = 8,
+        d_model: int = 192,
+        n_heads: int = 6,
+        num_layers: int = 3,
+        dim_feedforward: int = 512,
+        dropout: float = 0.3,
+        max_frames: int = 64,
     ):
         super().__init__()
-        self.pooling = pooling
-        self.use_gcn = use_gcn
-        self.use_ctr_gcn = use_ctr_gcn and use_gcn
-        self.num_kpts = num_kpts
-        self.feat_dim = feat_dim
-
-        if self.use_ctr_gcn:
-            if ctr_gcn_channels is None:
-                ctr_gcn_channels = [feat_dim, gcn_hidden, gcn_hidden, feat_dim]
-            self.gcn = CTRSpatialGCN(
-                in_channels=feat_dim,
-                channels=ctr_gcn_channels,
-                rel_reduction=ctr_rel_reduction,
-                num_subsets=ctr_num_subsets,
-                num_joints=num_kpts,
-                dropout=gcn_dropout,
-            )
-        else:
-            self.register_buffer("A_fallback", torch.from_numpy(build_adjacency_67()))
-            self.gcn = None
-
-        self.stem = nn.Sequential(
-            nn.Conv1d(input_dim, d_model, kernel_size=5, padding=2),
-            nn.BatchNorm1d(d_model),
-            nn.ReLU(),
-            nn.Dropout(input_dropout),
-            nn.Conv1d(d_model, d_model, kernel_size=3, padding=1),
-            nn.BatchNorm1d(d_model),
-            nn.ReLU(),
-            nn.Dropout(input_dropout),
+        parts = torch.from_numpy(graph_partitions_67())
+        self.graph = nn.ModuleList(
+            GraphBlock(c_in, c_out, parts, graph_reduction, dropout * 0.33)
+            for c_in, c_out in zip(graph_channels[:-1], graph_channels[1:])
         )
-        self.pos = PositionalEncoding(d_model, max_len + 16)
-        self.cls = (
-            nn.Parameter(torch.zeros(1, 1, d_model)) if pooling == "cls" else None
+        self.project = nn.Sequential(nn.Linear(NUM_KPTS * graph_channels[-1], d_model), nn.LayerNorm(d_model))
+        self.temporal = nn.ModuleList([TemporalConv(d_model, 5, dropout * 0.33), TemporalConv(d_model, 5, dropout * 0.33)])
+        self.cls_token = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.positions = nn.Parameter(torch.randn(1, max_frames + 1, d_model) * 0.02)
+        layer = nn.TransformerEncoderLayer(
+            d_model, n_heads, dim_feedforward, dropout, activation="gelu", batch_first=True, norm_first=True
         )
-        if self.cls is not None:
-            nn.init.trunc_normal_(self.cls, std=0.02)
-
-        enc = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=n_heads,
-            dim_feedforward=dim_feedforward,
-            dropout=dropout,
-            batch_first=True,
-            activation="gelu",
-            norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(enc, num_layers=num_layers, enable_nested_tensor=False)
-        self.drop = nn.Dropout(dropout)
-        self.head = nn.Linear(d_model, num_classes)
+        self.encoder = nn.TransformerEncoder(layer, num_layers, enable_nested_tensor=False)
+        self.out_norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, num_classes))
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        B, T, D = x.shape
-        if self.use_ctr_gcn and D == self.num_kpts * self.feat_dim:
-            x_flat = x.view(B * T, self.num_kpts, self.feat_dim)
-            x_gcn = self.gcn(x_flat, B=B, T=T, mask=mask)
-            x = x_gcn.reshape(B, T, D)
-
-        x = self.stem(x.permute(0, 2, 1)).permute(0, 2, 1)
-
-        if self.pooling == "cls" and self.cls is not None:
-            x = torch.cat([self.cls.expand(B, 1, -1), x], dim=1)
-            mask = torch.cat(
-                [torch.ones(B, 1, device=mask.device, dtype=torch.bool), mask],
-                dim=1,
-            )
-
-        x = self.pos(x)
-        h = self.encoder(x, src_key_padding_mask=~mask)
-
-        if self.pooling == "cls":
-            pooled = h[:, 0]
-        else:
-            m = mask.unsqueeze(-1).float()
-            pooled = (h * m).sum(1) / m.sum(1).clamp(min=1.0)
-
-        return self.head(self.drop(pooled))
+        B, T, _ = x.shape
+        g = x.view(B, T, NUM_KPTS, FEAT_DIM).permute(0, 3, 1, 2)  # (B, C, T, V)
+        w = mask[:, None, :, None].float()
+        for block in self.graph:
+            g = block(g, w)
+        h = self.project(g.permute(0, 2, 3, 1).reshape(B, T, -1))
+        for conv in self.temporal:
+            h = conv(h, mask.float())
+        h = torch.cat([self.cls_token.expand(B, -1, -1), h], dim=1) + self.positions[:, : T + 1]
+        keep = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=mask.device), mask], dim=1)
+        h = self.encoder(h, src_key_padding_mask=~keep)
+        return self.head(self.out_norm(h[:, 0]))
 
 
 @torch.no_grad()
@@ -287,72 +143,55 @@ def classify_holistic_segment(
     max_frames: int,
     device: torch.device,
     cap: int = 192,
-    clips: int = 3,
 ) -> torch.Tensor:
-    """Multi-clip test-time averaging ported from Sign2Text `classify_segment`."""
-    x2 = preprocess_holistic_segment(seg_tx67x7, max_frames=max_frames, cap=cap)
-    T, D = x2.shape
-
-    if T <= max_frames:
-        xt = torch.from_numpy(x2).unsqueeze(0).to(device)
-        mt = torch.ones(1, T, dtype=torch.bool, device=device)
-        return torch.softmax(model(xt, mt), dim=-1)[0].cpu()
-
-    ms = T - max_frames
-    starts = (
-        np.linspace(0, ms, clips).astype(int).tolist()
-        if clips > 2
-        else ([ms // 2] if clips == 1 else [0, ms])
-    )
-    cx, cm = [], []
-    for s in starts:
-        c = x2[s : s + max_frames]
-        cl = c.shape[0]
-        if cl < max_frames:
-            c = np.concatenate([c, np.zeros((max_frames - cl, D), np.float32)])
-            m = np.zeros(max_frames, dtype=bool)
-            m[:cl] = True
-        else:
-            m = np.ones(max_frames, dtype=bool)
-        cx.append(c)
-        cm.append(m)
-
-    xb = torch.from_numpy(np.stack(cx)).to(device)
-    mb = torch.from_numpy(np.stack(cm)).to(device)
+    """Class probabilities for one segment; long segments are averaged over half-overlapping windows."""
+    x = preprocess_holistic_segment(seg_tx67x7, max_frames=max_frames, cap=cap)
+    T = x.shape[0]
+    stride = max(1, max_frames // 2)
+    starts = list(range(0, max(1, T - max_frames + 1), stride))
+    if T > max_frames and starts[-1] != T - max_frames:
+        starts.append(T - max_frames)
+    windows = np.zeros((len(starts), max_frames, x.shape[1]), dtype=np.float32)
+    masks = np.zeros((len(starts), max_frames), dtype=bool)
+    for i, s in enumerate(starts):
+        chunk = x[s : s + max_frames]
+        windows[i, : len(chunk)] = chunk
+        masks[i, : len(chunk)] = True
+    xb = torch.from_numpy(windows).to(device)
+    mb = torch.from_numpy(masks).to(device)
     return torch.softmax(model(xb, mb), dim=-1).mean(0).cpu()
+
+
+MODEL_KEYS = ("graph_channels", "graph_reduction", "d_model", "n_heads", "num_layers", "dim_feedforward", "max_frames")
 
 
 def load_word_checkpoint(
     ckpt_path: Path, device: Optional[torch.device] = None
 ) -> Tuple[SignGCNTransformer, Dict[str, int], Dict[int, str], Dict[str, Any]]:
-    if device is None:
-        device = torch.device("cpu")
+    device = device or torch.device("cpu")
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    cfg = ck["config"]
+    cfg: Dict[str, Any] = ck["config"]
+    if "graph_channels" not in cfg:
+        raise ValueError(f"{ckpt_path} was saved by the old (pre-rewrite) word model; retrain it with train_phase2_wlasl.py")
     l2i: Dict[str, int] = ck["label2idx"]
-    i2l: Dict[int, str] = {int(v): k for k, v in l2i.items()}
+    model = SignGCNTransformer(num_classes=len(l2i), dropout=0.0, **{k: cfg[k] for k in MODEL_KEYS})
+    model.load_state_dict(ck.get("ema_state") or ck["model_state"])
+    model.to(device).eval()
+    return model, l2i, {int(v): k for k, v in l2i.items()}, cfg
 
-    model = SignGCNTransformer(
-        input_dim=int(cfg.get("input_dim", FLAT_DIM)),
-        num_classes=len(l2i),
-        d_model=int(cfg.get("d_model", 256)),
-        n_heads=int(cfg.get("n_heads", 8)),
-        num_layers=int(cfg.get("num_layers", 4)),
-        dim_feedforward=int(cfg.get("dim_feedforward", 768)),
-        dropout=0.0,
-        input_dropout=0.0,
-        max_len=int(cfg.get("max_frames", 64)),
-        pooling=cfg.get("pooling", "cls"),
-        use_gcn=bool(cfg.get("use_gcn", True)),
-        gcn_hidden=int(cfg.get("gcn_hidden", 64)),
-        gcn_dropout=0.0,
-        use_ctr_gcn=bool(cfg.get("use_ctr_gcn", True)),
-        ctr_gcn_channels=cfg.get("ctr_gcn_channels", [FEAT_DIM, 64, 64, FEAT_DIM]),
-        ctr_rel_reduction=int(cfg.get("ctr_rel_reduction", 8)),
-        ctr_num_subsets=int(cfg.get("ctr_num_subsets", 3)),
-    ).to(device)
 
-    state = ck.get("ema_state") or ck["model_state"]
-    model.load_state_dict(state, strict=True)
-    model.eval()
-    return model, l2i, i2l, cfg
+if __name__ == "__main__":
+    # Self-check: shapes, masking, and that padded frames don't change the prediction.
+    torch.manual_seed(0)
+    m = SignGCNTransformer(num_classes=5, dropout=0.0).eval()
+    x = torch.randn(2, 64, FLAT_DIM)
+    mask = torch.ones(2, 64, dtype=torch.bool)
+    mask[1, 40:] = False
+    out = m(x, mask)
+    assert out.shape == (2, 5)
+    x2 = x.clone()
+    x2[1, 40:] = 99.0  # garbage in padded frames must not matter
+    assert torch.allclose(m(x2, mask)[1], out[1], atol=1e-4), "padding leaks into prediction"
+    p = classify_holistic_segment(m, np.random.rand(150, NUM_KPTS, FEAT_DIM).astype(np.float32), 64, torch.device("cpu"))
+    assert p.shape == (5,) and abs(float(p.sum()) - 1) < 1e-4
+    print("ok", sum(t.numel() for t in m.parameters()), "params")

@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
 """
-Phase 1 Dataset Downloader & Multi-Process MediaPipe Hand Landmark Extractor.
+Phase 1 letter data: MediaPipe hand landmarks from two CC BY 4.0 datasets.
 
-Combines all three Phase 1 datasets cleanly:
-  1. Hugging Face `juanjodurillo/asl-hg`:
-     - Strict participant split (`P1–P8` train, `P9–P10` unseen-signer holdout test!)
-     - Filters to the 24 static letters (`A–I`, `K–Y`), dropping digits `0–9` (handshape
-       clashes `0/O`, `2/V`, `6/W`, `1/D`) and static mid-air snapshots of `J`/`Z`.
-  2. Kaggle `grassknoted/asl-alphabet`:
-     - Stratified sample of static `A–I`, `K–Y` + `SPACE` + `DELETE` (dropping `NOTHING`
-       since empty frames are handled natively by MediaPipe no-hand detection).
-  3. Mendeley `SignAlphaSet` (`8fmvr9m98w` v3 — `ASL_dynamic.zip` + `SignAlphaSet.zip`):
-     - Real dynamic motion video sequences for **`J`** and **`Z`** (plus dynamic `A–Y`
-       clips) so `TemporalLetterNet` learns true 16-frame trajectories for `J` and `Z`,
-       plus stratified static `A–Y` samples!
+  1. Hugging Face `juanjodurillo/asl-hg` (participants P1–P10):
+     - The 24 static letters (`A–I`, `K–Y`), every image (P9–P10 is the HF test split).
+     - Digits 3, 4, 5, 7, 8 become `NOTHING`: real hand shapes that are not letters.
+       Digits 0, 1, 2, 6, 9 are dropped because they share a handshape with O, D, V, W, F.
+  2. Mendeley `SignAlphaSet` (`8fmvr9m98w` v3): static `A–Y` images and motion clips,
+     the only source of `J` and `Z`.
 
-Applies 20% edge border padding before MediaPipe Hands on cropped images to prevent
-border fingertip clipping, and stores aspect-ratio-corrected `(21, 3)` landmarks and
-`(16, 84)` sequence features in `translate/ml_backend/data/phase1_letters.npz`.
+Kaggle `grassknoted/asl-alphabet` (GPL-2.0) is no longer used, so the shipped weights
+carry no GPL data. SPACE and DELETE are on-screen buttons, not signs.
+
+Pads each image by 20% before MediaPipe Hands so fingertips at the border are found,
+and saves aspect-corrected `(21, 3)` landmarks to `ml_backend/data/phase1_letters.npz`.
 """
 
 from __future__ import annotations
@@ -31,7 +27,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
-import kagglehub
 import numpy as np
 import requests
 from datasets import load_dataset
@@ -52,8 +47,9 @@ OUT_NPZ = BACKEND_DIR / "data" / "phase1_letters.npz"
 STATIC_LETTERS_24 = [
     c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in ("J", "Z")
 ]
-ALL_28_LABELS = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["SPACE", "DELETE"]
-LABEL_TO_IDX: Dict[str, int] = {lbl: i for i, lbl in enumerate(ALL_28_LABELS)}
+ALL_LABELS = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["NOTHING"]
+LABEL_TO_IDX: Dict[str, int] = {lbl: i for i, lbl in enumerate(ALL_LABELS)}
+NOTHING_DIGITS = ("3", "4", "5", "7", "8")
 
 # Worker-local MediaPipe Hands instance
 _MP_HANDS = None
@@ -147,16 +143,16 @@ def download_file_stream(url: str, dest: Path, desc: str) -> Path:
 
 def step1_extract_hf_asl_hg(
     executor: cf.ProcessPoolExecutor,
-    max_train_per_class: int = 450,
-) -> Tuple[List[Tuple[np.ndarray, int]], List[Tuple[np.ndarray, int]]]:
-    print("\n=== [1/3] Loading Hugging Face `juanjodurillo/asl-hg` ===")
+    max_train_per_class: Optional[int] = None,
+) -> Tuple[List[Tuple[np.ndarray, int, str]], List[Tuple[np.ndarray, int, str]]]:
+    print("\n=== [1/2] Loading Hugging Face `juanjodurillo/asl-hg` ===")
     ds = load_dataset("juanjodurillo/asl-hg")
     label_feat = ds["train"].features["label"]
     label_names = getattr(label_feat, "names", None)
 
     def _gather_tasks(split_name: str, per_class_cap: Optional[int]) -> List[Tuple[bytes, int]]:
         split = ds[split_name]
-        buckets: Dict[str, List[bytes]] = {c: [] for c in STATIC_LETTERS_24}
+        buckets: Dict[str, List[Tuple[bytes, str]]] = {c: [] for c in STATIC_LETTERS_24 + ["NOTHING"]}
         for row in tqdm(split, desc=f"Scanning asl-hg/{split_name}"):
             raw_lbl = row["label"]
             lbl_str = (
@@ -164,6 +160,8 @@ def step1_extract_hf_asl_hg(
                 if (label_names is not None and isinstance(raw_lbl, int))
                 else str(raw_lbl).strip().upper()
             )
+            if lbl_str in NOTHING_DIGITS:
+                lbl_str = "NOTHING"
             if lbl_str not in buckets:
                 continue
             img_obj = row["image"]
@@ -175,7 +173,7 @@ def step1_extract_hf_asl_hg(
                 b = img_obj["bytes"]
             else:
                 continue
-            buckets[lbl_str].append(b)
+            buckets[lbl_str].append((b, str(row["participant_id"])))
 
         rng = random.Random(42)
         tasks: List[Tuple[bytes, int]] = []
@@ -183,121 +181,36 @@ def step1_extract_hf_asl_hg(
             if per_class_cap and len(items) > per_class_cap:
                 items = rng.sample(items, per_class_cap)
             idx = LABEL_TO_IDX[lbl_str]
-            for b in items:
-                tasks.append((b, idx))
+            for b, pid in items:
+                tasks.append((b, (idx, pid)))
         return tasks
 
     train_tasks = _gather_tasks("train", max_train_per_class)
     test_tasks = _gather_tasks("test", None)  # Keep 100% of unseen P9-P10 static letters!
 
-    train_lms: List[Tuple[np.ndarray, int]] = []
+    train_lms: List[Tuple[np.ndarray, int, str]] = []
     for res in tqdm(
         executor.map(_worker_extract_bytes, train_tasks, chunksize=32),
         total=len(train_tasks),
         desc="MediaPipe asl-hg train (P1-P8)",
     ):
         if res is not None:
-            train_lms.append(res)
+            train_lms.append((res[0], *res[1]))
 
-    test_lms: List[Tuple[np.ndarray, int]] = []
+    test_lms: List[Tuple[np.ndarray, int, str]] = []
     for res in tqdm(
         executor.map(_worker_extract_bytes, test_tasks, chunksize=32),
         total=len(test_tasks),
         desc="MediaPipe asl-hg unseen test (P9-P10)",
     ):
         if res is not None:
-            test_lms.append(res)
+            test_lms.append((res[0], *res[1]))
 
     print(
         f"[asl-hg] Extracted {len(train_lms)}/{len(train_tasks)} train, "
         f"{len(test_lms)}/{len(test_tasks)} unseen-signer test landmarks."
     )
     return train_lms, test_lms
-
-
-def step2_extract_kaggle_grassknoted(
-    executor: cf.ProcessPoolExecutor,
-    per_letter_cap: int = 300,
-    per_cmd_cap: int = 900,
-) -> Tuple[List[Tuple[np.ndarray, int]], List[Tuple[np.ndarray, int]]]:
-    print("\n=== [2/3] Downloading & Extracting Kaggle `grassknoted/asl-alphabet` ===")
-    ds_root = Path(kagglehub.dataset_download("grassknoted/asl-alphabet"))
-    print(f"[grassknoted] Path: {ds_root}")
-
-    # Find directory containing 'A', 'B', ..., 'SPACE' or 'space'
-    train_root = None
-    for p in [ds_root] + list(ds_root.rglob("*")):
-        if p.is_dir() and (p / "A").is_dir() and (p / "B").is_dir():
-            train_root = p
-            break
-    if train_root is None:
-        raise RuntimeError(f"Could not locate A-Z folders inside {ds_root}")
-
-    rng = random.Random(42)
-    train_tasks: List[Tuple[str, int]] = []
-    val_tasks: List[Tuple[str, int]] = []
-
-    for sub in sorted(train_root.iterdir()):
-        if not sub.is_dir():
-            continue
-        lbl = sub.name.strip().upper()
-        if lbl in ("NOTHING", "J", "Z"):
-            continue
-        if lbl == "DEL":
-            lbl = "DELETE"
-        if lbl not in LABEL_TO_IDX:
-            continue
-
-        files = sorted(
-            [str(f) for f in sub.iterdir() if f.suffix.lower() in (".jpg", ".jpeg", ".png")]
-        )
-        if not files:
-            continue
-
-        cap = per_cmd_cap if lbl in ("SPACE", "DELETE") else per_letter_cap
-        # Evenly stride across the 3,000 sequential video frames so we sample diverse poses
-        if len(files) > cap:
-            step_idx = np.linspace(0, len(files) - 1, cap).astype(int)
-            sampled = [files[i] for i in step_idx]
-        else:
-            sampled = files
-
-        idx = LABEL_TO_IDX[lbl]
-        # Reserve last 15% of SPACE and DELETE for command test evaluation
-        if lbl in ("SPACE", "DELETE"):
-            cut = int(len(sampled) * 0.85)
-            for fp in sampled[:cut]:
-                train_tasks.append((fp, idx))
-            for fp in sampled[cut:]:
-                val_tasks.append((fp, idx))
-        else:
-            rng.shuffle(sampled)
-            for fp in sampled:
-                train_tasks.append((fp, idx))
-
-    out_train: List[Tuple[np.ndarray, int]] = []
-    for res in tqdm(
-        executor.map(_worker_extract_path, train_tasks, chunksize=32),
-        total=len(train_tasks),
-        desc="MediaPipe grassknoted train",
-    ):
-        if res is not None:
-            out_train.append(res)
-
-    out_val: List[Tuple[np.ndarray, int]] = []
-    for res in tqdm(
-        executor.map(_worker_extract_path, val_tasks, chunksize=32),
-        total=len(val_tasks),
-        desc="MediaPipe grassknoted SPACE/DELETE val",
-    ):
-        if res is not None:
-            out_val.append(res)
-
-    print(
-        f"[grassknoted] Extracted {len(out_train)}/{len(train_tasks)} train, "
-        f"{len(out_val)}/{len(val_tasks)} SPACE/DELETE holdout landmarks."
-    )
-    return out_train, out_val
 
 
 def _extract_video_hand_trajectories(
@@ -382,7 +295,7 @@ def step3_extract_mendeley_sign_alpha_set(
     List[Tuple[List[np.ndarray], int]],
     List[Tuple[List[np.ndarray], int]],
 ]:
-    print("\n=== [3/3] Downloading & Extracting Mendeley `SignAlphaSet` (8fmvr9m98w v3) ===")
+    print("\n=== [2/2] Downloading & Extracting Mendeley `SignAlphaSet` (8fmvr9m98w v3) ===")
     meta = requests.get(
         "https://data.mendeley.com/public-api/datasets/8fmvr9m98w", timeout=20
     ).json()
@@ -509,8 +422,8 @@ def step3_extract_mendeley_sign_alpha_set(
                 for s in seq_list[-n_val:]:
                     dyn_val_seqs.append((s, idx))
 
-        j_cnt = sum(1 for _, i in dyn_train_seqs + dyn_val_seqs if ALL_28_LABELS[i] == "J")
-        z_cnt = sum(1 for _, i in dyn_train_seqs + dyn_val_seqs if ALL_28_LABELS[i] == "Z")
+        j_cnt = sum(1 for _, i in dyn_train_seqs + dyn_val_seqs if ALL_LABELS[i] == "J")
+        z_cnt = sum(1 for _, i in dyn_train_seqs + dyn_val_seqs if ALL_LABELS[i] == "Z")
         print(
             f"[SignAlphaSet Dynamic] Extracted {len(dyn_train_seqs)} train clips, "
             f"{len(dyn_val_seqs)} val clips (J={j_cnt}, Z={z_cnt})."
@@ -525,22 +438,22 @@ def main() -> None:
     print(f"Starting Phase 1 extraction with {num_workers} MediaPipe worker processes...")
 
     with cf.ProcessPoolExecutor(max_workers=num_workers, initializer=_init_worker) as ex:
-        hf_train, hf_test = step1_extract_hf_asl_hg(ex, max_train_per_class=450)
-        gk_train, gk_val = step2_extract_kaggle_grassknoted(
-            ex, per_letter_cap=300, per_cmd_cap=900
-        )
+        hf_train, hf_test = step1_extract_hf_asl_hg(ex)
         mn_static, mn_dyn_train, mn_dyn_val = step3_extract_mendeley_sign_alpha_set(
             ex, static_per_letter_cap=200
         )
 
     # Pack static landmarks (N, 21, 3) + labels (N,)
-    all_static_train = hf_train + gk_train + mn_static
-    static_train_X = np.stack([x for x, _ in all_static_train], axis=0).astype(np.float32)
-    static_train_y = np.array([y for _, y in all_static_train], dtype=np.int64)
+    # asl-hg rows carry a participant id (P1..P10); other sources get "" (no signer labels)
+    all_static_train = hf_train + [(x, y, "") for x, y in mn_static]
+    static_train_X = np.stack([r[0] for r in all_static_train], axis=0).astype(np.float32)
+    static_train_y = np.array([r[1] for r in all_static_train], dtype=np.int64)
+    static_train_pid = np.array([r[2] for r in all_static_train])
 
-    all_static_test = hf_test + gk_val
-    static_test_X = np.stack([x for x, _ in all_static_test], axis=0).astype(np.float32)
-    static_test_y = np.array([y for _, y in all_static_test], dtype=np.int64)
+    all_static_test = hf_test
+    static_test_X = np.stack([r[0] for r in all_static_test], axis=0).astype(np.float32)
+    static_test_y = np.array([r[1] for r in all_static_test], dtype=np.int64)
+    static_test_pid = np.array([r[2] for r in all_static_test])
 
     # Store variable-length dynamic landmark trajectories as object array of (T_i, 21, 3)
     # so the trainer can apply online temporal cropping, speed jitter, & 3D rotation!
@@ -556,11 +469,13 @@ def main() -> None:
 
     np.savez_compressed(
         OUT_NPZ,
-        labels=np.array(ALL_28_LABELS),
+        labels=np.array(ALL_LABELS),
         static_train_X=static_train_X,
         static_train_y=static_train_y,
         static_test_X=static_test_X,
         static_test_y=static_test_y,
+        static_train_pid=static_train_pid,
+        static_test_pid=static_test_pid,
         hf_unseen_count=np.array([len(hf_test)], dtype=np.int64),
         dyn_train_X=dyn_train_X,
         dyn_train_y=dyn_train_y,

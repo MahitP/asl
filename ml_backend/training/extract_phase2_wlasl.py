@@ -47,10 +47,10 @@ def _init_holistic_worker() -> None:
 
 
 def _extract_single_video(
-    task: Tuple[str, int, str, int, int]
-) -> Optional[Tuple[np.ndarray, int, str]]:
+    task: Tuple[str, int, str, int, int, str, int]
+) -> Optional[Tuple[np.ndarray, int, str, str, int]]:
     global _HOLISTIC
-    video_path, class_idx, split_name, frame_start, frame_end = task
+    video_path, class_idx, split_name, frame_start, frame_end, video_id, signer_id = task
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return None
@@ -117,7 +117,7 @@ def _extract_single_video(
     if hands_seen < 2 or len(feats) < 5:
         return None
 
-    return np.stack(feats, axis=0).astype(np.float32), class_idx, split_name
+    return np.stack(feats, axis=0).astype(np.float32), class_idx, split_name, video_id, signer_id
 
 
 def main() -> None:
@@ -166,6 +166,8 @@ def main() -> None:
     print(f"[WLASL] Indexed {len(video_index)} local `.mp4` files.")
 
     train_X, train_y = [], []
+    # (video_id, signer_id) per clip, so training can split by signer (signer_id from WLASL_v0.3.json)
+    meta: Dict[str, List[Tuple[str, int]]] = {"train": [], "val": [], "test": []}
     val_X, val_y = [], []
     test_X, test_y = [], []
     label2idx: Dict[str, int] = {}
@@ -180,13 +182,18 @@ def main() -> None:
         val_y.extend(prev["val_y"].tolist())
         test_X.extend(list(prev["test_X"]))
         test_y.extend(prev["test_y"].tolist())
+        for k in meta:  # older bundles may lack ids; -1 = unknown signer
+            n = len(prev[f"{k}_y"])
+            vids = prev[f"{k}_vid"] if f"{k}_vid" in prev else [""] * n
+            sigs = prev[f"{k}_signer"] if f"{k}_signer" in prev else [-1] * n
+            meta[k].extend(zip(map(str, vids), map(int, sigs)))
         print(
             f"[Reuse] Loaded {len(prev_l2i)} classes from {args.reuse_npz} "
             f"(train={len(train_X)}, val={len(val_X)}, test={len(test_X)})!"
         )
 
     entries = json.loads(json_path.read_text(encoding="utf-8"))[: args.num_classes]
-    tasks: List[Tuple[str, int, str, int, int]] = []
+    tasks: List[Tuple[str, int, str, int, int, str, int]] = []
 
     for entry in entries:
         gloss = str(entry["gloss"]).strip().upper().replace(" ", "_")
@@ -203,7 +210,8 @@ def main() -> None:
             split = str(inst.get("split", "train")).strip().lower()
             fs = int(inst.get("frame_start", 1) or 1)
             fe = int(inst.get("frame_end", -1) or -1)
-            tasks.append((str(video_index[vid]), c_idx, split, fs, fe))
+            signer = int(inst.get("signer_id", -1))
+            tasks.append((str(video_index[vid]), c_idx, split, fs, fe, vid, signer))
 
     print(
         f"[WLASL-{len(label2idx)}] Need to extract {len(tasks)} new video clips (total classes={len(label2idx)})."
@@ -222,16 +230,11 @@ def main() -> None:
             ):
                 if res is None:
                     continue
-                seq, c_idx, split = res
-                if split == "train":
-                    train_X.append(seq)
-                    train_y.append(c_idx)
-                elif split == "val":
-                    val_X.append(seq)
-                    val_y.append(c_idx)
-                else:
-                    test_X.append(seq)
-                    test_y.append(c_idx)
+                seq, c_idx, split, vid, signer = res
+                key = split if split in ("train", "val") else "test"
+                {"train": train_X, "val": val_X, "test": test_X}[key].append(seq)
+                {"train": train_y, "val": val_y, "test": test_y}[key].append(c_idx)
+                meta[key].append((vid, signer))
 
     def _to_obj_array(seqs: List[np.ndarray]) -> np.ndarray:
         arr = np.empty(len(seqs), dtype=object)
@@ -249,6 +252,8 @@ def main() -> None:
         val_y=np.array(val_y, dtype=np.int64),
         test_X=_to_obj_array(test_X),
         test_y=np.array(test_y, dtype=np.int64),
+        **{f"{k}_vid": np.array([m[0] for m in meta[k]]) for k in meta},
+        **{f"{k}_signer": np.array([m[1] for m in meta[k]], dtype=np.int64) for k in meta},
     )
     print(
         f"\nSaved Phase 2 WLASL-{len(label2idx)} dataset -> {out_npz}\n"

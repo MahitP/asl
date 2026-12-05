@@ -1,6 +1,6 @@
 """
 Wrist-centered, palm-normalized 3D hand feature extraction for ASL Fingerspelling
-(26 letters A-Z including dynamic J & Z + optional SPACE/DELETE commands).
+(26 letters A-Z including dynamic J & Z, plus NOTHING).
 
 Coordinate contract:
   - Input per frame: (21, 3) float32 array of MediaPipe hand landmarks (x, y, z)

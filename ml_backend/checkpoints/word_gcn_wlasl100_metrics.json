@@ -1,0 +1,28 @@
+{
+  "num_classes": 100,
+  "split": "official WLASL (signers overlap between train and test)",
+  "val_top1_pct": 72.73,
+  "val_top5_pct": 90.3,
+  "test_top1_pct": 69.0,
+  "test_top5_pct": 89.0,
+  "train_clips": 748,
+  "val_clips": 165,
+  "test_clips": 100,
+  "test_top_confusions": [
+    "BEFORE -> ENJOY x2",
+    "CANDY -> CORN x1",
+    "CANDY -> HEARING x1",
+    "COUSIN -> TALL x1",
+    "FINE -> WHAT x1",
+    "THIN -> SHIRT x1",
+    "THIN -> NOW x1",
+    "WALK -> BEFORE x1",
+    "COOL -> SHORT x1",
+    "COOL -> CANDY x1",
+    "FINISH -> LANGUAGE x1",
+    "LIKE -> WHITE x1",
+    "LIKE -> SAME x1",
+    "WHAT -> GRADUATE x1",
+    "TALL -> COMPUTER x1"
+  ]
+}

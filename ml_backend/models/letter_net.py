@@ -6,9 +6,10 @@ but could not recognize motion letters J & Z) with a gated Temporal Trajectory B
 over rolling 16-frame hand windows (`84` features/frame = 78 geometric + 6 velocity).
 
 Supports:
-  - All 26 ASL letters `A–Z` (including dynamic `J` pinky-hook & `Z` index-zigzag!)
-  - Optional fingerspelling commands `SPACE` and `DELETE` (28 classes total)
-  - Instant single-frame inference `(B, 1, 84)` OR rolling sequence `(B, T, 84)`!
+  - All 26 ASL letters `A–Z` (including dynamic `J` pinky-hook & `Z` index-zigzag)
+  - `NOTHING` (a hand that is not showing a letter), 27 classes total
+  - Single-frame inference `(B, 1, 84)` or a rolling sequence `(B, T, 84)`
+  - A softmax temperature fitted on a held-out participant, so probabilities are calibrated
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ class TemporalLetterNet(nn.Module):
 
     def __init__(
         self,
-        num_classes: int = 28,
+        num_classes: int = 27,
         input_dim: int = TOTAL_HAND_DIM,
         static_dim: int = STATIC_HAND_DIM,
         hidden_dim: int = 256,
@@ -140,6 +141,7 @@ class LoadedLetterModel:
     window_size: int = 16
     feat_mean: Optional[np.ndarray] = None
     feat_std: Optional[np.ndarray] = None
+    temperature: float = 1.0
 
     def normalize(self, arr: np.ndarray) -> np.ndarray:
         if self.feat_mean is not None and self.feat_std is not None:
@@ -152,7 +154,7 @@ class LoadedLetterModel:
         if normed.ndim == 2:
             normed = normed[None, :, :]  # (1, T, 84)
         xt = torch.from_numpy(normed).to(self.device)
-        logits = self.model(xt)[0]
+        logits = self.model(xt)[0] / self.temperature
         probs = torch.softmax(logits, dim=-1).cpu().numpy()
         top_idx = np.argsort(-probs)[:5]
         top5 = [(self.labels[int(i)], float(probs[int(i)])) for i in top_idx]
@@ -186,4 +188,5 @@ def load_letter_checkpoint(ckpt_path: Path, device: Optional[torch.device] = Non
         window_size=int(cfg.get("window_size", 16)),
         feat_mean=np.asarray(feat_mean, dtype=np.float32) if feat_mean is not None else None,
         feat_std=np.asarray(feat_std, dtype=np.float32) if feat_std is not None else None,
+        temperature=float(cfg.get("temperature", 1.0)),
     )

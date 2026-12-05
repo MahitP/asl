@@ -69,3 +69,9 @@ bun.lock
 /ml_backend/.venv/
 /ml_backend/data/
 /ml_backend/**/__pycache__/
+
+# Training logs and per-fold evaluation outputs
+/ml_backend/logs/
+/ml_backend/checkpoints/folds/
+# Old v1 letter model (trained on GPL Kaggle data): local comparison only, never ship
+/ml_backend/checkpoints/*.v1.pt

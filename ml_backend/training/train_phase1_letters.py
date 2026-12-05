@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
 """
-Phase 1 Trainer for `TemporalLetterNet` (28 classes: `A–Z` including dynamic `J` & `Z`,
-plus `SPACE` and `DELETE`) on Apple Silicon MPS GPU.
+Trains `TemporalLetterNet` (A–Z including motion letters J and Z, plus NOTHING) on MPS.
 
-Key ML techniques incorporated from Sign2Text + temporal augmentation:
-  1. Converts static `(21, 3)` landmarks into realistic 16-frame natural micro-tremor /
-     gentle-drift stationary sequences (`v ≈ 0`) with +/-18 deg 2D rotation, 3D scale,
-     finger-joint noise, and 15% left-hand mirror augmentation!
-  2. Converts dynamic `SignAlphaSet` trajectories (especially `J` & `Z`, plus `A–Y`)
-     into heavily augmented 16-frame motion sequences (temporal sub-window cropping,
-     speed scaling, +/-15 deg rotation, scale/jitter) with balanced class oversampling
-     so `J` and `Z` get equal gradient weight alongside static letters!
-  3. Trains with AdamW, CosineAnnealingLR, Label Smoothing (0.05), and EMA weights (0.995),
-     and evaluates separately on:
-       - Unseen Signers Holdout (`juanjodurillo/asl-hg` P9–P10)
-       - `SPACE` / `DELETE` Command Holdout
-       - Dynamic Motion Holdout (`J` & `Z` + dynamic clips)
+  1. Static `(21, 3)` hands become 16-frame "held still" sequences with small tremor and drift.
+     Motion clips (J, Z and other SignAlphaSet clips) are cropped in time and oversampled.
+  2. Every training hand gets a random camera view: 3D rotation around the wrist, size,
+     aspect and shear changes, noise on one finger, and sometimes a mirror (never for J/Z,
+     whose mirrored path is a different movement).
+  3. ASL-HG participants are split three ways: test (default P9, P10), one calibration
+     participant, and the rest for training. The calibration participant only fits the
+     softmax temperature, so the engine's thresholds read as real probabilities.
+  4. AdamW, cosine LR, label smoothing 0.05, EMA weights; the final-epoch EMA is kept,
+     so test data never picks the epoch.
 """
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import math
 import random
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -49,18 +47,37 @@ METRICS_JSON = CKPT_DIR / "letter_net_metrics.json"
 WINDOW_SIZE = 16
 
 
-def rotate_landmarks_2d(lm: np.ndarray, deg: float) -> np.ndarray:
-    """Rotate (..., 21, 3) landmarks around wrist in XY plane."""
-    rad = math.radians(deg)
-    c, s = math.cos(rad), math.sin(rad)
-    out = lm.copy()
-    w = out[..., 0:1, :2]
-    rel = out[..., :, :2] - w
-    rx = rel[..., 0] * c - rel[..., 1] * s
-    ry = rel[..., 0] * s + rel[..., 1] * c
-    out[..., :, 0] = rx + w[..., 0]
-    out[..., :, 1] = ry + w[..., 1]
-    return out
+def _rotation(roll: float, yaw: float, pitch: float) -> np.ndarray:
+    """3x3 rotation from degrees: roll in the image plane, yaw about y, pitch about x."""
+    r, y, p = (math.radians(a) for a in (roll, yaw, pitch))
+    rz = np.array([[math.cos(r), -math.sin(r), 0], [math.sin(r), math.cos(r), 0], [0, 0, 1]])
+    ry = np.array([[math.cos(y), 0, math.sin(y)], [0, 1, 0], [-math.sin(y), 0, math.cos(y)]])
+    rx = np.array([[1, 0, 0], [0, math.cos(p), -math.sin(p)], [0, math.sin(p), math.cos(p)]])
+    return (rz @ ry @ rx).astype(np.float32)
+
+
+def random_view(lm: np.ndarray, allow_mirror: bool = True, mild: bool = False) -> np.ndarray:
+    """Re-film a (21, 3) hand or a (T, 21, 3) clip from a random nearby camera, pivoting on the
+    first frame's wrist so a clip's motion path turns with the hand. `mild` is the v1 recipe:
+    in-plane rotation, size and mirror only."""
+    wrist = lm.reshape(-1, 21, 3)[0, 0].copy()
+    rel = lm - wrist
+    if mild:
+        if allow_mirror and random.random() < 0.15:
+            rel[..., 0] = -rel[..., 0]
+        rel = rel @ _rotation(random.uniform(-18, 18), 0, 0).T * random.uniform(0.85, 1.18)
+        return (rel + wrist).astype(np.float32)
+    if allow_mirror and random.random() < 0.2:
+        rel[..., 0] = -rel[..., 0]
+    rel = rel @ _rotation(random.uniform(-18, 18), random.uniform(-25, 25), random.uniform(-20, 20)).T
+    rel[..., 0] += random.uniform(-0.1, 0.1) * rel[..., 1]  # shear
+    rel[..., 0] *= random.uniform(0.9, 1.1)  # aspect
+    rel *= random.uniform(0.85, 1.18)
+    if random.random() < 0.2:  # a tracking error on one finger
+        f = random.randrange(5)
+        palm = float(np.linalg.norm(rel.reshape(-1, 21, 3)[0, 9]))
+        rel[..., 1 + 4 * f : 5 + 4 * f, :] += np.random.normal(0.0, 0.04 * palm, size=(4, 3)).astype(np.float32)
+    return (rel + wrist).astype(np.float32)
 
 
 class Phase1SequenceDataset(Dataset):
@@ -75,11 +92,13 @@ class Phase1SequenceDataset(Dataset):
         labels: List[str],
         augment: bool = True,
         dyn_repeat: int = 25,
+        view: str = "full",
     ):
         self.static_X = static_X
         self.static_y = static_y
         self.labels = labels
         self.augment = augment
+        self.mild = view == "mild"
 
         # Repeat dynamic clips in the epoch index so J & Z have strong representation
         self.dyn_X: List[np.ndarray] = []
@@ -120,14 +139,7 @@ class Phase1SequenceDataset(Dataset):
             f = extract_hand_frame_features(lm, prev_landmarks=None)
             return np.repeat(f[None, :], WINDOW_SIZE, axis=0)
 
-        # Geometric augmentations
-        if random.random() < 0.15:
-            # Left-hand signer mirror simulation
-            lm[:, 0] = -lm[:, 0]
-        deg = random.uniform(-18.0, 18.0)
-        lm = rotate_landmarks_2d(lm, deg)
-        scale = random.uniform(0.85, 1.18)
-        lm = (lm - lm[0:1]) * scale + lm[0:1]
+        lm = random_view(lm, mild=self.mild)
 
         # Simulate realistic micro-tremor + slight hand drift while holding a static sign
         # so the model knows small natural webcam wobble is STILL a static sign (not J/Z)!
@@ -154,15 +166,7 @@ class Phase1SequenceDataset(Dataset):
                 start = random.randint(0, T - sub_len)
                 seq_lms = seq_lms[start : start + sub_len]
 
-            if random.random() < 0.15 and label_str not in ("J", "Z"):
-                seq_lms[:, :, 0] = -seq_lms[:, :, 0]
-
-            deg = random.uniform(-15.0, 15.0)
-            seq_lms = rotate_landmarks_2d(seq_lms, deg)
-
-            scale = random.uniform(0.85, 1.15)
-            w0 = seq_lms[:, 0:1, :]
-            seq_lms = (seq_lms - w0) * scale + w0 * random.uniform(0.92, 1.08)
+            seq_lms = random_view(seq_lms, allow_mirror=label_str not in ("J", "Z"), mild=self.mild)
             seq_lms += np.random.normal(0.0, 0.002, size=seq_lms.shape).astype(np.float32)
 
         return extract_hand_sequence_features(
@@ -180,109 +184,117 @@ def compute_dataset_stats(ds: Phase1SequenceDataset, sample_size: int = 6000) ->
 
 
 @torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    feat_mean_t: torch.Tensor,
-    feat_std_t: torch.Tensor,
-    device: torch.device,
-) -> Tuple[float, np.ndarray, np.ndarray]:
+def predict_logits(
+    model: nn.Module, loader: DataLoader, feat_mean_t: torch.Tensor, feat_std_t: torch.Tensor, device: torch.device
+) -> Tuple[np.ndarray, np.ndarray]:
     model.eval()
-    preds_all, y_all = [], []
+    logits, ys = [], []
     for xb, yb in loader:
-        xb = xb.to(device)
-        xb = (xb - feat_mean_t) / feat_std_t
-        logits = model(xb)
-        preds = logits.argmax(dim=-1).cpu().numpy()
-        preds_all.append(preds)
-        y_all.append(yb.numpy())
-    p = np.concatenate(preds_all)
-    y = np.concatenate(y_all)
-    acc = float((p == y).mean()) if len(y) > 0 else 0.0
-    return acc, p, y
+        logits.append(model((xb.to(device) - feat_mean_t) / feat_std_t).float().cpu().numpy())
+        ys.append(yb.numpy())
+    if not logits:
+        return np.zeros((0, 1), dtype=np.float32), np.zeros((0,), dtype=np.int64)
+    return np.concatenate(logits), np.concatenate(ys)
+
+
+def fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
+    """Softmax temperature with the lowest negative log-likelihood on held-out data (Guo et al., 2017)."""
+    lt, yt = torch.from_numpy(logits).double(), torch.from_numpy(y)
+    grid = np.exp(np.linspace(np.log(0.25), np.log(6.0), 160))
+    nll = [nn.functional.cross_entropy(lt / t, yt).item() for t in grid]
+    return round(float(grid[int(np.argmin(nll))]), 4)
+
+
+def calibration_error(logits: np.ndarray, y: np.ndarray, temperature: float, bins: int = 15) -> float:
+    """Expected calibration error in %: |accuracy - confidence| per confidence bin, weighted by bin size."""
+    p = torch.softmax(torch.from_numpy(logits) / temperature, dim=-1).numpy()
+    conf, pred = p.max(1), p.argmax(1)
+    ece = 0.0
+    for lo, hi in zip(np.linspace(0, 1, bins + 1)[:-1], np.linspace(0, 1, bins + 1)[1:]):
+        m = (conf > lo) & (conf <= hi)
+        if m.any():
+            ece += m.mean() * abs((pred[m] == y[m]).mean() - conf[m].mean())
+    return round(100.0 * float(ece), 2)
+
+
+def pct(mask: np.ndarray) -> float:
+    return round(100.0 * float(mask.mean()), 2) if mask.size else 0.0
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--test-participants", default="P9,P10",
+                        help="asl-hg participants held out for testing (they never appear in training)")
+    parser.add_argument("--calib-participant", default="",
+                        help="asl-hg participant used only to fit the softmax temperature (default: highest-numbered "
+                             "non-test one; 'none' trains on every non-test participant and keeps temperature 1)")
+    parser.add_argument("--aug", choices=["full", "mild"], default="full",
+                        help="full: 3D camera angles, shear, finger noise; mild: the v1 recipe (in-plane rotation, size, mirror)")
+    parser.add_argument("--tag", default="",
+                        help="if set, write metrics to checkpoints/folds/letters_<tag>.json and leave the live checkpoint alone")
+    args = parser.parse_args()
+    test_pids = set(args.test_participants.split(","))
+
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
 
     if not DATA_NPZ.exists():
         raise FileNotFoundError(f"Run extract_phase1_letters.py first! Missing {DATA_NPZ}")
-
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     bundle = np.load(DATA_NPZ, allow_pickle=True)
     labels: List[str] = [str(x) for x in bundle["labels"].tolist()]
-    static_train_X = bundle["static_train_X"]
-    static_train_y = bundle["static_train_y"]
-    static_test_X = bundle["static_test_X"]
-    static_test_y = bundle["static_test_y"]
-    hf_unseen_count = int(bundle["hf_unseen_count"][0])
+    if "NOTHING" not in labels or "static_train_pid" not in bundle:
+        raise SystemExit("phase1_letters.npz is from an older extractor; re-run extract_phase1_letters.py")
+    nothing = labels.index("NOTHING")
+
+    # Split ASL-HG by participant: test participants, one calibration participant, the rest train.
+    pid = np.concatenate([bundle["static_train_pid"], bundle["static_test_pid"]])
+    all_X = np.concatenate([bundle["static_train_X"], bundle["static_test_X"]])
+    all_y = np.concatenate([bundle["static_train_y"], bundle["static_test_y"]])
+    others = sorted(set(pid) - {""} - test_pids, key=lambda p: int(p[1:]))
+    calib_pid = args.calib_participant or others[-1]
+    is_test = np.isin(pid, list(test_pids))
+    is_calib = pid == calib_pid
+    is_train = ~(is_test | is_calib)
+    assert is_test.any() and (is_calib.any() or calib_pid == "none"), "test or calibration participant not in the data"
+    print(f"Test participants {sorted(test_pids)}: {int(is_test.sum())} images | calibration {calib_pid}: "
+          f"{int(is_calib.sum())} | training participants {sorted(set(pid[is_train]) - {''}, key=lambda p: int(p[1:]))}")
+
     dyn_train_X = list(bundle["dyn_train_X"])
     dyn_train_y = bundle["dyn_train_y"]
     dyn_val_X = list(bundle["dyn_val_X"])
     dyn_val_y = bundle["dyn_val_y"]
-
-    # Check if J and Z exist in dynamic clips; log counts clearly
     for ch in ("J", "Z"):
         idx = labels.index(ch)
-        tr_c = int((dyn_train_y == idx).sum())
-        va_c = int((dyn_val_y == idx).sum())
-        print(f"Dynamic `{ch}` clips -> train: {tr_c}, val: {va_c}")
+        print(f"Motion `{ch}` clips -> train: {int((dyn_train_y == idx).sum())}, held out: {int((dyn_val_y == idx).sum())}")
 
-    train_ds = Phase1SequenceDataset(
-        static_train_X,
-        static_train_y,
-        dyn_train_X,
-        dyn_train_y,
-        labels=labels,
-        augment=True,
-        dyn_repeat=20,
-    )
-    unseen_hf_ds = Phase1SequenceDataset(
-        static_test_X[:hf_unseen_count],
-        static_test_y[:hf_unseen_count],
-        [],
-        np.zeros((0,), dtype=np.int64),
-        labels=labels,
-        augment=False,
-    )
-    full_val_ds = Phase1SequenceDataset(
-        static_test_X,
-        static_test_y,
-        dyn_val_X,
-        dyn_val_y,
-        labels=labels,
-        augment=False,
-    )
+    no_static = (np.zeros((0, 21, 3), dtype=np.float32), np.zeros((0,), dtype=np.int64))
+    no_dyn = ([], np.zeros((0,), dtype=np.int64))
+    train_ds = Phase1SequenceDataset(all_X[is_train], all_y[is_train], dyn_train_X, dyn_train_y,
+                                     labels=labels, augment=True, dyn_repeat=20, view=args.aug)
+    test_ds = Phase1SequenceDataset(all_X[is_test], all_y[is_test], *no_dyn, labels=labels, augment=False)
+    calib_ds = Phase1SequenceDataset(all_X[is_calib], all_y[is_calib], dyn_val_X, dyn_val_y, labels=labels, augment=False)
+    motion_ds = Phase1SequenceDataset(*no_static, dyn_val_X, dyn_val_y, labels=labels, augment=False)
 
     print("Computing feature normalization statistics...")
     feat_mean, feat_std = compute_dataset_stats(train_ds)
 
-    # Balanced class sampling so all 28 classes (including J, Z, SPACE, DELETE) train evenly
+    # Balanced class sampling so rare classes (J, Z) still train
     class_counts = np.bincount(train_ds.all_targets, minlength=len(labels)).astype(np.float64)
     class_weights = np.where(class_counts > 0, 1.0 / np.sqrt(class_counts), 0.0)
     sample_weights = torch.from_numpy(class_weights[train_ds.all_targets]).double()
     sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_ds), replacement=True)
 
-    train_loader = DataLoader(
-        train_ds, batch_size=256, sampler=sampler, num_workers=4, persistent_workers=True
-    )
-    unseen_loader = DataLoader(unseen_hf_ds, batch_size=512, shuffle=False, num_workers=2)
-    val_loader = DataLoader(full_val_ds, batch_size=512, shuffle=False, num_workers=2)
+    train_loader = DataLoader(train_ds, batch_size=256, sampler=sampler, num_workers=4, persistent_workers=True)
+    eval_loader = lambda ds: DataLoader(ds, batch_size=512, shuffle=False, num_workers=2)  # noqa: E731
+    test_loader, calib_loader, motion_loader = eval_loader(test_ds), eval_loader(calib_ds), eval_loader(motion_ds)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     print(f"Training TemporalLetterNet ({len(labels)} classes) on {device}...")
-
-    model = TemporalLetterNet(
-        num_classes=len(labels),
-        input_dim=TOTAL_HAND_DIM,
-        hidden_dim=256,
-        dropout=0.20,
-    ).to(device)
+    model = TemporalLetterNet(num_classes=len(labels), input_dim=TOTAL_HAND_DIM, hidden_dim=256, dropout=0.20).to(device)
     ema_model = copy.deepcopy(model)
     ema_decay = 0.99
-
     feat_mean_t = torch.from_numpy(feat_mean).to(device)
     feat_std_t = torch.from_numpy(feat_std).to(device)
 
@@ -290,89 +302,80 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=3e-5)
     criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
-
-    best_val_acc = 0.0
-    best_unseen_acc = 0.0
     t0 = time.time()
 
     for epoch in range(1, epochs + 1):
         model.train()
-        running_loss = 0.0
-        steps = 0
+        running_loss, steps = 0.0, 0
         for xb, yb in train_loader:
-            xb = xb.to(device)
+            xb = (xb.to(device) - feat_mean_t) / feat_std_t
             yb = yb.to(device)
-            xb = (xb - feat_mean_t) / feat_std_t
-
             optimizer.zero_grad(set_to_none=True)
-            logits = model(xb)
-            loss = criterion(logits, yb)
+            loss = criterion(model(xb), yb)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
-
             with torch.no_grad():
                 for ep, p in zip(ema_model.parameters(), model.parameters()):
                     ep.data.mul_(ema_decay).add_(p.data, alpha=1.0 - ema_decay)
                 for eb, b in zip(ema_model.buffers(), model.buffers()):
                     eb.data.copy_(b.data)
-
             running_loss += float(loss.item())
             steps += 1
-
         scheduler.step()
 
-        if epoch == 1 or epoch % 3 == 0 or epoch == epochs:
-            val_acc, val_p, val_y = evaluate(ema_model, val_loader, feat_mean_t, feat_std_t, device)
-            unseen_acc, _, _ = evaluate(ema_model, unseen_loader, feat_mean_t, feat_std_t, device)
-            print(
-                f"Epoch {epoch:02d}/{epochs} | loss={running_loss/max(steps,1):.4f} "
-                f"| Combined Holdout={val_acc*100:.2f}% | Unseen Signers (P9-P10)={unseen_acc*100:.2f}% "
-                f"| elapsed={time.time()-t0:.1f}s"
-            )
-            if val_acc >= best_val_acc:
-                best_val_acc = val_acc
-                best_unseen_acc = unseen_acc
-                torch.save(
-                    {
-                        "labels": labels,
-                        "config": {
-                            "input_dim": TOTAL_HAND_DIM,
-                            "static_dim": 78,
-                            "hidden_dim": 256,
-                            "window_size": WINDOW_SIZE,
-                        },
-                        "model_state": model.state_dict(),
-                        "ema_state": ema_model.state_dict(),
-                        "feat_mean": feat_mean,
-                        "feat_std": feat_std,
-                        "best_val_acc": best_val_acc,
-                        "best_unseen_signer_acc": best_unseen_acc,
-                    },
-                    OUT_CKPT,
-                )
+        if epoch == 1 or epoch % 3 == 0 or epoch == epochs:  # progress only; never used to pick the epoch
+            lg, yy = predict_logits(ema_model, test_loader, feat_mean_t, feat_std_t, device)
+            print(f"Epoch {epoch:02d}/{epochs} | loss={running_loss/max(steps,1):.4f} "
+                  f"| Unseen Signers={pct(lg.argmax(1) == yy)}% | elapsed={time.time()-t0:.1f}s", flush=True)
 
-    # Final per-class evaluation report using best checkpoint
-    best_payload = torch.load(OUT_CKPT, map_location="cpu", weights_only=False)
-    ema_model.load_state_dict(best_payload["ema_state"])
-    val_acc, val_p, val_y = evaluate(ema_model, val_loader, feat_mean_t, feat_std_t, device)
-    unseen_acc, _, _ = evaluate(ema_model, unseen_loader, feat_mean_t, feat_std_t, device)
-
-    per_class = {}
-    for idx, lbl in enumerate(labels):
-        mask = val_y == idx
-        if mask.any():
-            per_class[lbl] = round(float((val_p[mask] == idx).mean()) * 100.0, 2)
+    # Final-epoch EMA: fit the temperature on the calibration participant, then score once on test.
+    cal_lg, cal_y = predict_logits(ema_model, calib_loader, feat_mean_t, feat_std_t, device)
+    temperature = fit_temperature(cal_lg, cal_y) if is_calib.any() else 1.0
+    te_lg, te_y = predict_logits(ema_model, test_loader, feat_mean_t, feat_std_t, device)
+    mo_lg, mo_y = predict_logits(ema_model, motion_loader, feat_mean_t, feat_std_t, device)
+    te_p, mo_p = te_lg.argmax(1), mo_lg.argmax(1)
+    is_letter = te_y != nothing
+    wrong = Counter((labels[a], labels[b]) for a, b in zip(te_y, te_p) if a != b)
 
     metrics = {
-        "combined_holdout_acc_pct": round(val_acc * 100.0, 2),
-        "unseen_signers_p9_p10_acc_pct": round(unseen_acc * 100.0, 2),
+        "unseen_signers_acc_pct": pct(te_p[is_letter] == te_y[is_letter]),
+        "unseen_signers": sorted(test_pids),
+        "calibration_participant": calib_pid,
+        "augmentation": args.aug,
+        "unseen_signer_images": int(is_test.sum()),
+        "unseen_letters_called_nothing_pct": pct(te_p[is_letter] == nothing),
+        "unseen_nothing_recall_pct": pct(te_p[~is_letter] == nothing),
+        "unseen_signers_per_letter_pct": {
+            labels[i]: pct(te_p[te_y == i] == i) for i in np.unique(te_y) if i != nothing
+        },
+        "unseen_top_confusions": [f"{a} -> {b} x{n}" for (a, b), n in wrong.most_common(12)],
+        "motion_holdout_acc_pct": pct(mo_p == mo_y),
+        "motion_holdout_per_letter_pct": {ch: pct(mo_p[mo_y == labels.index(ch)] == labels.index(ch)) for ch in ("J", "Z")},
+        "temperature": temperature,
+        "unseen_calibration_error_pct": {"before": calibration_error(te_lg, te_y, 1.0),
+                                         "after": calibration_error(te_lg, te_y, temperature)},
+        "note": "unseen-signer accuracy covers the 24 static letters (a letter read as NOTHING counts as wrong). "
+                "NOTHING here is ASL-HG digits 3/4/5/7/8. Motion holdout clips (J/Z and others) come from "
+                "SignAlphaSet signers who also appear in training (no signer labels).",
         "num_classes": len(labels),
         "labels": labels,
-        "per_class_acc_pct": per_class,
     }
-    METRICS_JSON.write_text(json.dumps(metrics, indent=2))
-    print(f"\n=== Phase 1 Training Complete! Saved -> {OUT_CKPT} ===")
+    ckpt_path, metrics_path = OUT_CKPT, METRICS_JSON
+    if args.tag:
+        (CKPT_DIR / "folds").mkdir(exist_ok=True)
+        ckpt_path, metrics_path = CKPT_DIR / "folds" / f"letters_{args.tag}.pt", CKPT_DIR / "folds" / f"letters_{args.tag}.json"
+    torch.save({
+        "labels": labels,
+        "config": {"input_dim": TOTAL_HAND_DIM, "static_dim": 78, "hidden_dim": 256,
+                   "window_size": WINDOW_SIZE, "temperature": temperature},
+        "model_state": model.state_dict(),
+        "ema_state": ema_model.state_dict(),
+        "feat_mean": feat_mean,
+        "feat_std": feat_std,
+    }, ckpt_path)
+    metrics_path.write_text(json.dumps(metrics, indent=2))
+    print(f"Saved -> {ckpt_path}")
     print(json.dumps(metrics, indent=2))
 
 

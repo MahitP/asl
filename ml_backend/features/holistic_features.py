@@ -1,9 +1,9 @@
 """
 67-node MediaPipe Holistic feature extractor and CTR-GCN skeletal graph builder.
 
-Adapted from `kokoc30/Sign2Text-ASL-English` (`backend/new_Inference.py` and
-`curated600_resume2.yaml`), replacing the 133-node CPU RTMPose-WholeBody layout
-with a unified 67-node MediaPipe Holistic graph shared identically between:
+The idea of a whole-body keypoint graph with per-node position/velocity/acceleration
+features comes from `kokoc30/Sign2Text-ASL-English` (133-node RTMPose layout); this
+file is SignASL's own 67-node MediaPipe Holistic version, shared identically between:
   1. Offline WLASL video extraction (`mp.solutions.holistic`)
   2. Live browser streaming (`@mediapipe/holistic` in `sign/translate`)
 
@@ -19,13 +19,12 @@ Node Layout (NUM_KPTS = 67):
   - [25..45] (21 Left Hand nodes 0..20)
   - [46..66] (21 Right Hand nodes 0..20)
 
-Per-node feature channels (FEAT_DIM = 7, matching Sign2Text CTR-GCN):
+Per-node feature channels (FEAT_DIM = 7):
   [x, y, conf, vx, vy, ax, ay]
 """
 
 from __future__ import annotations
 
-from collections import deque
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -37,7 +36,7 @@ NUM_KPTS = 67
 FEAT_DIM = 7
 FLAT_DIM = NUM_KPTS * FEAT_DIM  # 469
 
-# Node indices inside the 67-node graph (mirrors Sign2Text constants!)
+# Node indices inside the 67-node graph
 SHOULDER_L, SHOULDER_R = 5, 6
 ELBOW_L, ELBOW_R = 7, 8
 WRIST_L, WRIST_R = 9, 10
@@ -87,73 +86,37 @@ def get_skeleton_edges_67() -> List[Tuple[int, int]]:
     return edges
 
 
-def build_adjacency_67() -> np.ndarray:
-    """Normalized symmetric physical adjacency matrix (67, 67)."""
-    edges = get_skeleton_edges_67()
-    A = np.zeros((NUM_KPTS, NUM_KPTS), dtype=np.float32)
-    for i, j in edges:
-        A[i, j] = 1.0
-        A[j, i] = 1.0
-    np.fill_diagonal(A, 1.0)
-    D = A.sum(axis=1)
-    D_inv_sqrt = np.zeros_like(D)
-    pos = D > 0
-    D_inv_sqrt[pos] = 1.0 / np.sqrt(D[pos])
-    D_mat = np.diag(D_inv_sqrt)
-    return (D_mat @ A @ D_mat).astype(np.float32)
+def graph_partitions_67() -> np.ndarray:
+    """ST-GCN "spatial configuration" partitions (Yan et al. 2018, sec. 3.3) -> (3, 67, 67).
 
+    Hop distance is measured from the nearest shoulder (the body's centre of mass is
+    not a landmark). For each joint i and neighbour j (including i itself):
+      partition 0: j as far from the shoulders as i (incl. i)  ("root")
+      partition 1: j closer to the shoulders than i            ("centripetal")
+      partition 2: j farther from the shoulders than i         ("centrifugal")
+    Rows are divided by the joint's total degree, so each joint averages its neighbours.
+    """
+    nbrs = [{i} for i in range(NUM_KPTS)]
+    for i, j in get_skeleton_edges_67():
+        nbrs[i].add(j)
+        nbrs[j].add(i)
 
-def build_adjacency_subsets_67(num_subsets: int = 3) -> np.ndarray:
-    """3-subset CTR-GCN adjacency (Identity, Centripetal, Centrifugal) via BFS from root=0."""
-    if num_subsets == 1:
-        return build_adjacency_67()[np.newaxis, ...]
+    hops = np.full(NUM_KPTS, -1, dtype=np.int64)
+    queue = [SHOULDER_L, SHOULDER_R]
+    hops[queue] = 0
+    for i in queue:  # breadth-first: the list grows while we walk it
+        for j in nbrs[i]:
+            if hops[j] < 0:
+                hops[j] = hops[i] + 1
+                queue.append(j)
+    assert (hops >= 0).all(), "skeleton graph is disconnected"
 
-    edges = get_skeleton_edges_67()
-    adj_list = {i: set() for i in range(NUM_KPTS)}
-    for i, j in edges:
-        adj_list[i].add(j)
-        adj_list[j].add(i)
-
-    depth = [-1] * NUM_KPTS
-    depth[0] = 0
-    q = deque([0])
-    while q:
-        node = q.popleft()
-        for nb in adj_list[node]:
-            if depth[nb] == -1:
-                depth[nb] = depth[node] + 1
-                q.append(nb)
+    parts = np.zeros((3, NUM_KPTS, NUM_KPTS), dtype=np.float32)
     for i in range(NUM_KPTS):
-        if depth[i] == -1:
-            depth[i] = 0
-
-    A_id = np.eye(NUM_KPTS, dtype=np.float32)
-    A_centripetal = np.zeros((NUM_KPTS, NUM_KPTS), dtype=np.float32)
-    A_centrifugal = np.zeros((NUM_KPTS, NUM_KPTS), dtype=np.float32)
-
-    for i, j in edges:
-        di, dj = depth[i], depth[j]
-        if di > dj:
-            A_centripetal[i, j] = 1.0
-            A_centrifugal[j, i] = 1.0
-        elif dj > di:
-            A_centripetal[j, i] = 1.0
-            A_centrifugal[i, i] = 0.0
-            A_centrifugal[i, j] = 1.0
-        else:
-            A_centripetal[i, j] = 1.0
-            A_centripetal[j, i] = 1.0
-
-    normed = []
-    for A in (A_id, A_centripetal, A_centrifugal):
-        D = A.sum(axis=1)
-        D_inv_sqrt = np.zeros_like(D)
-        pos = D > 0
-        D_inv_sqrt[pos] = 1.0 / np.sqrt(D[pos])
-        D_mat = np.diag(D_inv_sqrt)
-        normed.append((D_mat @ A @ D_mat).astype(np.float32))
-
-    return np.stack(normed, axis=0)
+        for j in nbrs[i]:
+            k = 0 if hops[j] == hops[i] else (1 if hops[j] < hops[i] else 2)
+            parts[k, i, j] = 1.0 / len(nbrs[i])
+    return parts
 
 
 def pack_holistic_67(
@@ -213,55 +176,40 @@ def pack_holistic_67(
 
 
 class HolisticFrameFeatureExtractor:
-    """Stateful per-frame (67, 7) feature extractor with EMA smoothing + v/a derivatives."""
+    """Streams packed (67, 3) frames -> (67, 7) [x, y, conf, vx, vy, ax, ay].
+
+    x, y are exponentially smoothed (only joints seen this frame are updated);
+    velocity/acceleration are frame differences, zero unless the joint was seen in
+    both frames. Call `reset()` between unrelated clips.
+    """
 
     def __init__(self, ema_alpha: float = EMA_ALPHA):
         self.ema_alpha = ema_alpha
         self.reset()
 
     def reset(self) -> None:
-        self.have_prev = False
-        self.prev_xy = np.zeros((NUM_KPTS, 2), dtype=np.float32)
-        self.prev_v = np.zeros((NUM_KPTS, 2), dtype=np.float32)
-        self.prev_vis = np.zeros(NUM_KPTS, dtype=bool)
-        self.sm_xy = np.zeros((NUM_KPTS, 2), dtype=np.float32)
+        self._xy: Optional[np.ndarray] = None
+        self._vel = np.zeros((NUM_KPTS, 2), dtype=np.float32)
+        self._seen = np.zeros(NUM_KPTS, dtype=bool)
 
     def process_packed(self, packed_67x3: np.ndarray) -> np.ndarray:
-        feat = np.zeros((NUM_KPTS, FEAT_DIM), dtype=np.float32)
-        feat[:, 0:3] = packed_67x3
-        xy = feat[:, 0:2]
-        sc = feat[:, 2]
-        vis = sc >= CONF_THRESH
-
-        if self.ema_alpha > 0:
-            if not self.have_prev:
-                self.sm_xy = xy.copy()
-            else:
-                self.sm_xy[vis] = (
-                    (1.0 - self.ema_alpha) * self.sm_xy[vis]
-                    + self.ema_alpha * xy[vis]
-                )
-            xy_use = self.sm_xy
+        raw = np.asarray(packed_67x3, dtype=np.float32)
+        seen = raw[:, 2] >= CONF_THRESH
+        if self._xy is None or self.ema_alpha <= 0:
+            xy = raw[:, :2].copy()
         else:
-            xy_use = xy
+            xy = self._xy.copy()
+            xy[seen] += self.ema_alpha * (raw[seen, :2] - xy[seen])
 
-        v = np.zeros((NUM_KPTS, 2), dtype=np.float32)
-        a = np.zeros((NUM_KPTS, 2), dtype=np.float32)
-        if self.have_prev:
-            ok = vis & self.prev_vis
-            if ok.any():
-                v[ok] = xy_use[ok] - self.prev_xy[ok]
-                a[ok] = v[ok] - self.prev_v[ok]
+        vel = np.zeros((NUM_KPTS, 2), dtype=np.float32)
+        acc = np.zeros((NUM_KPTS, 2), dtype=np.float32)
+        if self._xy is not None:
+            both = seen & self._seen
+            vel[both] = xy[both] - self._xy[both]
+            acc[both] = vel[both] - self._vel[both]
 
-        feat[:, 0:2] = xy_use
-        feat[:, 3:5] = v
-        feat[:, 5:7] = a
-
-        self.prev_xy = xy_use.copy()
-        self.prev_v = v.copy()
-        self.prev_vis = vis.copy()
-        self.have_prev = True
-        return feat
+        self._xy, self._vel, self._seen = xy, vel, seen
+        return np.concatenate([xy, raw[:, 2:3], vel, acc], axis=1).astype(np.float32)
 
 
 def preprocess_holistic_segment(

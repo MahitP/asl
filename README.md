@@ -58,8 +58,11 @@
 
 This repository extends **Sign Translate** with a local PyTorch + MediaPipe **Signed-to-Spoken ASL Recognition & Sentence Translation** engine (`ml_backend/`):
 
-- **Phase 1 — Fingerspelling (`TemporalLetterNet`):** 28 classes (`A–Z` including dynamic `J` & `Z`, plus `SPACE` and `DELETE`) with **99.04%** unseen-signer accuracy (`ml_backend/checkpoints/letter_net_best.pt`).
-- **Phase 2 — Word-Level ASL (`SignGCNTransformer`):** 67-node 3-subset CTR-GCN + Pre-Norm Transformer trained on **WLASL-300** (**63.9%** Val Top-1 / **84.3%** Val Top-5 across 300 words, `ml_backend/checkpoints/word_gcn_best.pt`) and **WLASL-100** (**75.0%** Test Top-1 / **91.0%** Test Top-5, `ml_backend/checkpoints/word_gcn_wlasl100.pt`).
+- **Phase 1 — Fingerspelling (`TemporalLetterNet`):** 28 classes (`A–Z` including dynamic `J` & `Z`, plus `SPACE` and `DELETE`). On the 24 static letters it scores **96.3% ± 2.3** on people it never saw in training (5 folds, 2 ASL-HG participants held out per fold); the shipped checkpoint scores **98.5%** on held-out participants P9–P10. Weakest letters: M, S, R (`ml_backend/checkpoints/letter_net_best.pt`).
+- **Phase 2 — Word-Level ASL (`SignGCNTransformer`):** 67-node CTR-GCN + Pre-Norm Transformer on MediaPipe Holistic landmarks.
+  - **WLASL-300** (`ml_backend/checkpoints/word_gcn_best.pt`): **57.4%** Top-1 / **83.0%** Top-5 on the official test split; **60.6% ± 4.1** Top-1 on signers never seen in training (5 folds).
+  - **WLASL-100** (`ml_backend/checkpoints/word_gcn_wlasl100.pt`): **69.0%** Top-1 / **89.0%** Top-5 on the official test split; **63.5% ± 5.8** Top-1 on unseen signers.
+  - WLASL's official split puts the same signers in train and test, so the unseen-signer numbers are the ones to expect for a new user. Full table and method: [`ml_backend/RESULTS.md`](ml_backend/RESULTS.md).
 - **Gloss-to-English Translation:** Motion-hysteresis `SignSpotter` + `GlossBuffer` + local Ollama LLM (`qwen2.5:3b-instruct`) with anti-hallucination validation and deterministic fallback normalization.
 - **Attribution:** See [`ml_backend/ATTRIBUTION.md`](ml_backend/ATTRIBUTION.md) and [`LICENSE.md`](LICENSE.md).
 

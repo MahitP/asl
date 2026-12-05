@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-Phase 2 Trainer for `SignGCNTransformer` (CTR-GCN + Conv1d + 4-Layer Transformer)
-on `WLASL-100` using Apple Silicon MPS GPU.
+Phase 2 trainer for `SignGCNTransformer` on WLASL (Apple Silicon MPS).
 
-Implements Sign2Text's full webcam domain-gap recipe (`config.json`):
+  --fold -1 (default): WLASL's official split (comparable to papers, but the same
+                       signers appear in train and test).
+  --fold i --folds 5:  signer-grouped cross-validation: test signers never appear in
+                       training. This is the honest "works on new people" number.
+
+Augmentation recipe (ideas from Sign2Text's published `config.json`):
   - Temporal speed scaling (`0.7x - 1.3x`), random temporal sub-cropping, idle padding
   - Shoulder-centered +/-15 deg rotation, spatial scaling, spatial jitter, frame drop
   - Temporal chunk masking, Mixup (`alpha=0.15`), Label Smoothing (`0.1`), EMA (`0.995`)
-  - Multi-clip test-time averaging (`classify_holistic_segment`) for Val & Test Top-1 / Top-5!
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import math
 import random
 import shutil
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -26,12 +30,12 @@ import numpy as np
 import requests
 import torch
 import torch.nn as nn
+from sklearn.model_selection import GroupKFold
 from torch.utils.data import DataLoader, Dataset
 
 from ml_backend.features.holistic_features import (
     CONF_THRESH,
     FEAT_DIM,
-    FLAT_DIM,
     SHOULDER_L,
     SHOULDER_R,
     preprocess_holistic_segment,
@@ -39,13 +43,12 @@ from ml_backend.features.holistic_features import (
 from ml_backend.models.sign_gcn_transformer import (
     SignGCNTransformer,
     classify_holistic_segment,
+    load_word_checkpoint,
 )
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-DATA_NPZ = BACKEND_DIR / "data" / "phase2_wlasl100.npz"
+DATA_NPZ = BACKEND_DIR / "data" / "phase2_wlasl300_signers.npz"
 CKPT_DIR = BACKEND_DIR / "checkpoints"
-OUT_CKPT = CKPT_DIR / "word_gcn_best.pt"
-METRICS_JSON = CKPT_DIR / "word_gcn_metrics.json"
 
 MAX_FRAMES = 64
 
@@ -158,228 +161,195 @@ class WLASLDataset(Dataset):
 
 
 @torch.no_grad()
-def evaluate_multiclip(
-    model: SignGCNTransformer,
-    seqs: List[np.ndarray],
-    labels: np.ndarray,
-    max_frames: int,
-    device: torch.device,
-) -> Tuple[float, float]:
+def predict_top5(model: SignGCNTransformer, seqs: List[np.ndarray], device: torch.device) -> np.ndarray:
+    """(N, 5) class indices, best first."""
     model.eval()
-    if len(seqs) == 0:
+    out = []
+    for seg in seqs:
+        probs = classify_holistic_segment(model, seg, max_frames=MAX_FRAMES, device=device)
+        out.append(probs.topk(min(5, probs.numel())).indices.numpy())
+    return np.stack(out) if out else np.zeros((0, 5), dtype=np.int64)
+
+
+def score(top5: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+    if len(y) == 0:
         return 0.0, 0.0
-    top1_ok = 0
-    top5_ok = 0
-    for seg, y in zip(seqs, labels):
-        probs = classify_holistic_segment(model, seg, max_frames=max_frames, device=device)
-        k = min(5, probs.numel())
-        _, topk_i = probs.topk(k)
-        top_list = topk_i.tolist()
-        if top_list[0] == int(y):
-            top1_ok += 1
-        if int(y) in top_list:
-            top5_ok += 1
-    n = len(seqs)
-    return top1_ok / n, top5_ok / n
+    return float((top5[:, 0] == y).mean()), float((top5 == y[:, None]).any(1).mean())
+
+
+def model_config(num_classes: int) -> Dict:
+    large = num_classes >= 200
+    return {
+        "graph_channels": [FEAT_DIM, 48, 48, 8],  # 64 tried on WLASL-100: no gain (val 71.5% vs 72.7%)
+        "graph_reduction": 8,
+        "d_model": 256 if large else 192,
+        "n_heads": 8 if large else 6,
+        "num_layers": 4 if large else 3,
+        "dim_feedforward": 768 if large else 512,
+        "max_frames": MAX_FRAMES,
+    }
+
+
+def train_model(train_X, train_y, num_classes, epochs, device, val=None, on_eval=None) -> SignGCNTransformer:
+    """Trains and returns the EMA model. If `val=(X, y)` is given, `on_eval(epoch, model, top1, top5)`
+    is called every 10 epochs so the caller can keep the best checkpoint; otherwise the final EMA is used."""
+    cfg = model_config(num_classes)
+    model = SignGCNTransformer(num_classes=num_classes, dropout=0.30, **cfg).to(device)
+    ema_model = copy.deepcopy(model)
+    ema_decay = 0.992
+    loader = DataLoader(WLASLDataset(train_X, train_y, augment=True), batch_size=32, shuffle=True, drop_last=True)
+
+    counts = np.bincount(train_y, minlength=num_classes).astype(np.float32)
+    mean_c = np.mean(counts[counts > 0])
+    cls_w = torch.from_numpy(np.where(counts > 0, mean_c / np.sqrt(np.maximum(counts, 1) * mean_c), 1.0).astype(np.float32))
+    criterion = nn.CrossEntropyLoss(weight=cls_w.to(device), label_smoothing=0.10)
+    base_lr, warmup = 8e-4, 8
+    optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=0.06)
+    t0 = time.time()
+
+    for epoch in range(1, epochs + 1):
+        if epoch <= warmup:
+            lr = base_lr * epoch / warmup
+        else:
+            lr = 1e-5 + 0.5 * (base_lr - 1e-5) * (1.0 + math.cos(math.pi * (epoch - warmup) / max(1, epochs - warmup)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
+
+        model.train()
+        loss_sum, steps = 0.0, 0
+        for xb, mb, yb in loader:
+            xb, mb, yb = xb.to(device), mb.to(device), yb.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            if random.random() < 0.25:  # mixup
+                lam = float(np.random.beta(0.15, 0.15))
+                perm = torch.randperm(xb.size(0), device=device)
+                logits = model(lam * xb + (1.0 - lam) * xb[perm], mb | mb[perm])
+                loss = lam * criterion(logits, yb) + (1.0 - lam) * criterion(logits, yb[perm])
+            else:
+                loss = criterion(model(xb, mb), yb)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 3.0)
+            optimizer.step()
+            with torch.no_grad():
+                for ep, p in zip(ema_model.parameters(), model.parameters()):
+                    ep.mul_(ema_decay).add_(p, alpha=1.0 - ema_decay)
+                for eb, b in zip(ema_model.buffers(), model.buffers()):
+                    eb.copy_(b)
+            loss_sum += float(loss.item())
+            steps += 1
+
+        if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
+            msg = f"Epoch {epoch:03d}/{epochs} | lr={lr:.5f} | loss={loss_sum / max(steps, 1):.4f}"
+            if val is not None:
+                net = ema_model if epoch >= 25 else model
+                t1, t5 = score(predict_top5(net, val[0], device), val[1])
+                msg += f" | val top1={t1 * 100:.2f}% top5={t5 * 100:.2f}%"
+                if on_eval:
+                    on_eval(epoch, net, t1, t5)
+            print(msg + f" | {time.time() - t0:.0f}s", flush=True)
+    return ema_model
+
+
+def report(top5: np.ndarray, y: np.ndarray, signers: np.ndarray, i2l: Dict[int, str]) -> Dict:
+    t1, t5 = score(top5, y)
+    per_signer = {
+        int(s): round(float((top5[signers == s, 0] == y[signers == s]).mean()) * 100, 1)
+        for s in np.unique(signers)
+    }
+    wrong = Counter((i2l[int(a)], i2l[int(b)]) for a, b in zip(y, top5[:, 0]) if a != b)
+    return {
+        "top1_pct": round(t1 * 100, 2),
+        "top5_pct": round(t5 * 100, 2),
+        "clips": int(len(y)),
+        "signers": int(len(per_signer)),
+        "per_signer_top1_pct": per_signer,
+        "top_confusions": [f"{a} -> {b} x{n}" for (a, b), n in wrong.most_common(15)],
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--data",
-        type=str,
-        default=str(DATA_NPZ),
-        help="Path to phase2_wlasl{K}.npz dataset bundle.",
-    )
+    parser.add_argument("--data", default=str(DATA_NPZ), help="phase2 npz bundle (from extract_phase2_wlasl.py)")
+    parser.add_argument("--classes", type=int, default=0, help="keep only the first K glosses (WLASL-K); 0 = all")
     parser.add_argument("--epochs", type=int, default=160)
+    parser.add_argument("--fold", type=int, default=-1,
+                        help="-1 = WLASL's official split (comparable to papers). 0..folds-1 = hold out that "
+                             "group of SIGNERS for testing (true unseen-signer accuracy)")
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--install", action="store_true", help="also copy the model to word_gcn_best.pt for the live server")
     args = parser.parse_args()
 
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
-
-    data_path = Path(args.data)
-    if not data_path.exists():
-        raise FileNotFoundError(f"Run extract_phase2_wlasl.py first! Missing {data_path}")
-
-    CKPT_DIR.mkdir(parents=True, exist_ok=True)
-    # Preserve existing WLASL-100 checkpoint before training a larger vocabulary
-    if OUT_CKPT.exists() and "300" in data_path.name:
-        backup_100 = CKPT_DIR / "word_gcn_wlasl100.pt"
-        if not backup_100.exists():
-            shutil.copy2(OUT_CKPT, backup_100)
-
-    bundle = np.load(data_path, allow_pickle=True)
-    label2idx: Dict[str, int] = json.loads(str(bundle["label2idx_json"][0]))
-    train_X = list(bundle["train_X"])
-    train_y = bundle["train_y"]
-    val_X = list(bundle["val_X"])
-    val_y = bundle["val_y"]
-    test_X = list(bundle["test_X"])
-    test_y = bundle["test_y"]
-
-    num_classes = len(label2idx)
-    print(
-        f"Training SignGCNTransformer on WLASL-{num_classes}: "
-        f"train={len(train_X)}, val={len(val_X)}, test={len(test_X)}"
-    )
-
-    train_ds = WLASLDataset(train_X, train_y, max_frames=MAX_FRAMES, augment=True)
-    train_loader = DataLoader(train_ds, batch_size=32, shuffle=True, drop_last=True, num_workers=0)
-
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    # Scale transformer capacity cleanly for WLASL-300 (matching Sign2Text's 347-class config.json)
-    is_large = num_classes >= 200
-    cfg = {
-        "input_dim": FLAT_DIM,
-        "max_frames": MAX_FRAMES,
-        "d_model": 256 if is_large else 192,
-        "n_heads": 8 if is_large else 6,
-        "num_layers": 4 if is_large else 3,
-        "dim_feedforward": 768 if is_large else 512,
-        "dropout": 0.30,
-        "input_dropout": 0.20,
-        "pooling": "cls",
-        "use_gcn": True,
-        "gcn_hidden": 64,
-        "gcn_dropout": 0.10,
-        "use_ctr_gcn": True,
-        "ctr_gcn_channels": [FEAT_DIM, 64, 64, FEAT_DIM],
-        "ctr_rel_reduction": 8,
-        "ctr_num_subsets": 3,
-    }
 
-    model = SignGCNTransformer(
-        input_dim=cfg["input_dim"],
-        num_classes=num_classes,
-        d_model=cfg["d_model"],
-        n_heads=cfg["n_heads"],
-        num_layers=cfg["num_layers"],
-        dim_feedforward=cfg["dim_feedforward"],
-        dropout=cfg["dropout"],
-        input_dropout=cfg["input_dropout"],
-        max_len=cfg["max_frames"],
-        pooling=cfg["pooling"],
-        use_gcn=cfg["use_gcn"],
-        gcn_hidden=cfg["gcn_hidden"],
-        gcn_dropout=cfg["gcn_dropout"],
-        use_ctr_gcn=cfg["use_ctr_gcn"],
-        ctr_gcn_channels=cfg["ctr_gcn_channels"],
-        ctr_rel_reduction=cfg["ctr_rel_reduction"],
-        ctr_num_subsets=cfg["ctr_num_subsets"],
-    ).to(device)
-    ema_model = copy.deepcopy(model)
-    ema_decay = 0.992
+    bundle = np.load(args.data, allow_pickle=True)
+    label2idx: Dict[str, int] = json.loads(str(bundle["label2idx_json"][0]))
+    K = args.classes or len(label2idx)
+    label2idx = {g: i for g, i in label2idx.items() if i < K}
+    i2l = {i: g for g, i in label2idx.items()}
 
-    counts = np.bincount(train_y, minlength=num_classes).astype(np.float32)
-    cls_w = np.where(counts > 0, np.mean(counts[counts > 0]) / np.sqrt(counts * np.mean(counts[counts > 0])), 1.0)
-    cls_w_t = torch.from_numpy(cls_w).to(device)
+    def split(name):
+        y = bundle[f"{name}_y"]
+        keep = y < K
+        X = [x for x, k in zip(bundle[f"{name}_X"], keep) if k]
+        sig = bundle[f"{name}_signer"][keep] if f"{name}_signer" in bundle else np.full(keep.sum(), -1)
+        return X, y[keep], sig
 
-    epochs = int(args.epochs)
-    warmup_epochs = 8
-    base_lr = 8e-4
-    optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=0.06)
-    criterion = nn.CrossEntropyLoss(weight=cls_w_t, label_smoothing=0.10)
+    (trX, trY, trS), (vaX, vaY, vaS), (teX, teY, teS) = split("train"), split("val"), split("test")
+    CKPT_DIR.mkdir(parents=True, exist_ok=True)
 
-    best_score = -1.0
-    t0 = time.time()
+    if args.fold >= 0:
+        X, Y, S = trX + vaX + teX, np.concatenate([trY, vaY, teY]), np.concatenate([trS, vaS, teS])
+        if (S < 0).any():
+            raise SystemExit("This bundle has no signer ids; re-run extract_phase2_wlasl.py")
+        test_idx = list(GroupKFold(n_splits=args.folds).split(Y, Y, groups=S))[args.fold][1]
+        is_test = np.zeros(len(Y), dtype=bool)
+        is_test[test_idx] = True
+        tr = np.where(~is_test)[0]
+        print(f"WLASL-{K} signer fold {args.fold}/{args.folds}: train={len(tr)} clips / {len(np.unique(S[tr]))} signers, "
+              f"test={len(test_idx)} clips / {len(np.unique(S[test_idx]))} unseen signers", flush=True)
+        model = train_model([X[i] for i in tr], Y[tr], K, args.epochs, device)
+        result = report(predict_top5(model, [X[i] for i in test_idx], device), Y[test_idx], S[test_idx], i2l)
+        result.update({"num_classes": K, "fold": args.fold, "folds": args.folds, "epochs": args.epochs,
+                       "classes_seen_in_train": int(len(np.unique(Y[tr]))),
+                       "test_clips_of_unseen_class": int((~np.isin(Y[test_idx], Y[tr])).sum())})
+        out = CKPT_DIR / "folds" / f"word_wlasl{K}_fold{args.fold}.json"
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(json.dumps(result, indent=2))
+        print(json.dumps({k: v for k, v in result.items() if k != "per_signer_top1_pct"}, indent=2))
+        return
 
-    for epoch in range(1, epochs + 1):
-        # Linear warmup + cosine decay
-        if epoch <= warmup_epochs:
-            lr = base_lr * (epoch / warmup_epochs)
-        else:
-            prog = (epoch - warmup_epochs) / max(1, epochs - warmup_epochs)
-            lr = 1e-5 + 0.5 * (base_lr - 1e-5) * (1.0 + math.cos(math.pi * prog))
-        for pg in optimizer.param_groups:
-            pg["lr"] = lr
+    print(f"WLASL-{K} official split: train={len(trX)}, val={len(vaX)}, test={len(teX)}", flush=True)
+    out_ckpt = CKPT_DIR / f"word_gcn_wlasl{K}.pt"
+    best = {"score": -1.0}
 
-        model.train()
-        loss_sum = 0.0
-        steps = 0
-        for xb, mb, yb in train_loader:
-            xb = xb.to(device)
-            mb = mb.to(device)
-            yb = yb.to(device)
+    def keep_best(epoch, net, t1, t5):  # checkpoint chosen on val only; test is touched once at the end
+        if t1 + 0.15 * t5 >= best["score"]:
+            best["score"] = t1 + 0.15 * t5
+            torch.save({"config": model_config(K), "label2idx": label2idx, "ema_state": net.state_dict(),
+                        "best_val_top1": t1, "best_val_top5": t5}, out_ckpt)
 
-            optimizer.zero_grad(set_to_none=True)
-
-            # Mixup (p=0.25, alpha=0.15)
-            if random.random() < 0.25:
-                lam = float(np.random.beta(0.15, 0.15))
-                perm = torch.randperm(xb.size(0), device=device)
-                xb_mix = lam * xb + (1.0 - lam) * xb[perm]
-                mb_mix = mb | mb[perm]
-                logits = model(xb_mix, mb_mix)
-                loss = lam * criterion(logits, yb) + (1.0 - lam) * criterion(logits, yb[perm])
-            else:
-                logits = model(xb, mb)
-                loss = criterion(logits, yb)
-
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 3.0)
-            optimizer.step()
-
-            with torch.no_grad():
-                for ep, p in zip(ema_model.parameters(), model.parameters()):
-                    ep.data.mul_(ema_decay).add_(p.data, alpha=1.0 - ema_decay)
-                for eb, b in zip(ema_model.buffers(), model.buffers()):
-                    eb.data.copy_(b.data)
-
-            loss_sum += float(loss.item())
-            steps += 1
-
-        if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
-            # Evaluate both raw model (early epochs before EMA warms up) & EMA model
-            eval_net = ema_model if epoch >= 25 else model
-            val_t1, val_t5 = evaluate_multiclip(eval_net, val_X, val_y, MAX_FRAMES, device)
-            score = val_t1 + 0.15 * val_t5
-            print(
-                f"Epoch {epoch:03d}/{epochs} | lr={lr:.5f} | loss={loss_sum/max(steps,1):.4f} "
-                f"| Val Top-1={val_t1*100:.2f}% Top-5={val_t5*100:.2f}% | elapsed={time.time()-t0:.1f}s"
-            )
-            if score >= best_score:
-                best_score = score
-                torch.save(
-                    {
-                        "config": cfg,
-                        "label2idx": label2idx,
-                        "model_state": model.state_dict(),
-                        "ema_state": eval_net.state_dict(),
-                        "best_val_acc": val_t1,
-                        "best_val_top5": val_t5,
-                    },
-                    OUT_CKPT,
-                )
-
-    best_ck = torch.load(OUT_CKPT, map_location="cpu", weights_only=False)
-    ema_model.load_state_dict(best_ck["ema_state"])
-    val_t1, val_t5 = evaluate_multiclip(ema_model, val_X, val_y, MAX_FRAMES, device)
-    test_t1, test_t5 = evaluate_multiclip(ema_model, test_X, test_y, MAX_FRAMES, device)
-
-    metrics = {
-        "num_classes": num_classes,
-        "val_top1_pct": round(val_t1 * 100.0, 2),
-        "val_top5_pct": round(val_t5 * 100.0, 2),
-        "test_top1_pct": round(test_t1 * 100.0, 2),
-        "test_top5_pct": round(test_t5 * 100.0, 2),
-        "train_clips": len(train_X),
-        "val_clips": len(val_X),
-        "test_clips": len(test_X),
-    }
-    metrics_file = CKPT_DIR / f"word_gcn_wlasl{num_classes}_metrics.json"
-    metrics_file.write_text(json.dumps(metrics, indent=2))
-    METRICS_JSON.write_text(json.dumps(metrics, indent=2))
-    print(f"\n=== Phase 2 WLASL-{num_classes} Training Complete! Saved -> {OUT_CKPT} ===")
+    train_model(trX, trY, K, args.epochs, device, val=(vaX, vaY), on_eval=keep_best)
+    model, _, _, _ = load_word_checkpoint(out_ckpt, device)
+    va1, va5 = score(predict_top5(model, vaX, device), vaY)
+    test = report(predict_top5(model, teX, device), teY, teS, i2l)
+    metrics = {"num_classes": K, "split": "official WLASL (signers overlap between train and test)",
+               "val_top1_pct": round(va1 * 100, 2), "val_top5_pct": round(va5 * 100, 2),
+               "test_top1_pct": test["top1_pct"], "test_top5_pct": test["top5_pct"],
+               "train_clips": len(trX), "val_clips": len(vaX), "test_clips": len(teX),
+               "test_top_confusions": test["top_confusions"]}
+    (CKPT_DIR / f"word_gcn_wlasl{K}_metrics.json").write_text(json.dumps(metrics, indent=2))
     print(json.dumps(metrics, indent=2))
 
-    # Automatically hot-reload live ML server on :8910 if running
-    try:
-        r = requests.post("http://127.0.0.1:8910/reload", timeout=5)
-        if r.ok:
-            print("Live ML backend (:8910) hot-reloaded:", r.json().get("word_model", {}).get("num_classes"), "words!")
-    except Exception:
-        pass
+    if args.install:
+        shutil.copy2(out_ckpt, CKPT_DIR / "word_gcn_best.pt")
+        (CKPT_DIR / "word_gcn_metrics.json").write_text(json.dumps(metrics, indent=2))
+        try:
+            requests.post("http://127.0.0.1:8910/reload", timeout=5)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

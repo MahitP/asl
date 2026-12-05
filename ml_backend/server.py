@@ -3,8 +3,8 @@
 Unified ASL Signed-to-Spoken ML Backend (`translate/ml_backend/server.py`).
 
 Serves both:
-  1. Phase 1 — Fingerspelling Letters & Commands (`A–Z` including dynamic `J` & `Z`,
-     `SPACE`, `DELETE`) via `TemporalLetterNet` + `LetterRecognitionEngine`.
+  1. Phase 1 — Fingerspelling letters (`A–Z` including dynamic `J` & `Z`; space and
+     delete are UI commands) via `TemporalLetterNet` + `LetterRecognitionEngine`.
   2. Phase 2 — Isolated & Continuous ASL Words + Natural English Sentences via
      `SignSpotter` + `SignGCNTransformer` (CTR-GCN + Transformer) + `OllamaTranslator`.
 
@@ -261,7 +261,7 @@ class WordRecognitionSession:
         return self._snapshot(event)
 
     def flush_now(self) -> Dict[str, Any]:
-        manual_seg = self.spotter._finalize() if self.spotter._feat_buf else None
+        manual_seg = self.spotter.finish() if self.spotter.state == SignSpotter.SIGNING else None
         if manual_seg is not None:
             self._classify_segment(manual_seg)
         tokens = self.gloss_buf.flush()
@@ -490,7 +490,7 @@ async def analyze_video(
                     for k, v in top5
                 ]
                 cur_t = engine.full_transcript.replace(" ", "")
-                if not cur_t and best_p >= 0.45:
+                if not cur_t and best_p >= 0.45 and best_u != "NOTHING":
                     engine.current_word = best_u
                 elif (
                     best_u == "J"
