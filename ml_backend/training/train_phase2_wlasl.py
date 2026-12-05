@@ -33,6 +33,7 @@ import torch.nn as nn
 from sklearn.model_selection import GroupKFold
 from torch.utils.data import DataLoader, Dataset
 
+from ml_backend.device import cpu_state_dict, select_device
 from ml_backend.features.holistic_features import (
     CONF_THRESH,
     FEAT_DIM,
@@ -277,12 +278,14 @@ def main() -> None:
                              "group of SIGNERS for testing (true unseen-signer accuracy)")
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--install", action="store_true", help="also copy the model to word_gcn_best.pt for the live server")
+    parser.add_argument("--name", default="",
+                        help="output name for other data, e.g. aslcitizen -> word_gcn_aslcitizen.pt (default: wlasl<K>)")
     args = parser.parse_args()
 
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = select_device()
 
     bundle = np.load(args.data, allow_pickle=True)
     label2idx: Dict[str, int] = json.loads(str(bundle["label2idx_json"][0]))
@@ -299,6 +302,7 @@ def main() -> None:
 
     (trX, trY, trS), (vaX, vaY, vaS), (teX, teY, teS) = split("train"), split("val"), split("test")
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
+    name = args.name or f"wlasl{K}"
 
     if args.fold >= 0:
         X, Y, S = trX + vaX + teX, np.concatenate([trY, vaY, teY]), np.concatenate([trS, vaS, teS])
@@ -315,32 +319,32 @@ def main() -> None:
         result.update({"num_classes": K, "fold": args.fold, "folds": args.folds, "epochs": args.epochs,
                        "classes_seen_in_train": int(len(np.unique(Y[tr]))),
                        "test_clips_of_unseen_class": int((~np.isin(Y[test_idx], Y[tr])).sum())})
-        out = CKPT_DIR / "folds" / f"word_wlasl{K}_fold{args.fold}.json"
+        out = CKPT_DIR / "folds" / f"word_{name}_fold{args.fold}.json"
         out.parent.mkdir(exist_ok=True)
         out.write_text(json.dumps(result, indent=2))
         print(json.dumps({k: v for k, v in result.items() if k != "per_signer_top1_pct"}, indent=2))
         return
 
     print(f"WLASL-{K} official split: train={len(trX)}, val={len(vaX)}, test={len(teX)}", flush=True)
-    out_ckpt = CKPT_DIR / f"word_gcn_wlasl{K}.pt"
+    out_ckpt = CKPT_DIR / f"word_gcn_{name}.pt"
     best = {"score": -1.0}
 
     def keep_best(epoch, net, t1, t5):  # checkpoint chosen on val only; test is touched once at the end
         if t1 + 0.15 * t5 >= best["score"]:
             best["score"] = t1 + 0.15 * t5
-            torch.save({"config": model_config(K), "label2idx": label2idx, "ema_state": net.state_dict(),
+            torch.save({"config": model_config(K), "label2idx": label2idx, "ema_state": cpu_state_dict(net),
                         "best_val_top1": t1, "best_val_top5": t5}, out_ckpt)
 
     train_model(trX, trY, K, args.epochs, device, val=(vaX, vaY), on_eval=keep_best)
     model, _, _, _ = load_word_checkpoint(out_ckpt, device)
     va1, va5 = score(predict_top5(model, vaX, device), vaY)
     test = report(predict_top5(model, teX, device), teY, teS, i2l)
-    metrics = {"num_classes": K, "split": "official WLASL (signers overlap between train and test)",
+    metrics = {"num_classes": K, "split": "the data file's own train/val/test split" if args.name else "official WLASL (signers overlap between train and test)",
                "val_top1_pct": round(va1 * 100, 2), "val_top5_pct": round(va5 * 100, 2),
                "test_top1_pct": test["top1_pct"], "test_top5_pct": test["top5_pct"],
                "train_clips": len(trX), "val_clips": len(vaX), "test_clips": len(teX),
                "test_top_confusions": test["top_confusions"]}
-    (CKPT_DIR / f"word_gcn_wlasl{K}_metrics.json").write_text(json.dumps(metrics, indent=2))
+    (CKPT_DIR / f"word_gcn_{name}_metrics.json").write_text(json.dumps(metrics, indent=2))
     print(json.dumps(metrics, indent=2))
 
     if args.install:

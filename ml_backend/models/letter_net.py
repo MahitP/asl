@@ -139,6 +139,7 @@ class LoadedLetterModel:
     labels: List[str]
     device: torch.device
     window_size: int = 16
+    feature_version: int = 1
     feat_mean: Optional[np.ndarray] = None
     feat_std: Optional[np.ndarray] = None
     temperature: float = 1.0
@@ -186,6 +187,7 @@ def load_letter_checkpoint(ckpt_path: Path, device: Optional[torch.device] = Non
         labels=labels,
         device=device,
         window_size=int(cfg.get("window_size", 16)),
+        feature_version=int(cfg.get("feature_version", 1)),
         feat_mean=np.asarray(feat_mean, dtype=np.float32) if feat_mean is not None else None,
         feat_std=np.asarray(feat_std, dtype=np.float32) if feat_std is not None else None,
         temperature=float(cfg.get("temperature", 1.0)),

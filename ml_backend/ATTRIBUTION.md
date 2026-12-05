@@ -22,5 +22,6 @@
 | ASL Alphabet, `grassknoted/asl-alphabet` (Kaggle) | not used since Phase 1 (was static letters, SPACE, DELETE in the v1 letter model) | GPL-2.0 (as listed on Kaggle) | removed so shipped letter weights carry no GPL data |
 | SignAlphaSet, Mendeley `10.17632/8fmvr9m98w.3` | dynamic J, Z and other letter clips | CC BY 4.0 | 3 signers, no signer labels |
 | WLASL via `risangbaskoro/wlasl-processed` (Kaggle) | word signs | C-UDA (academic/computational use only) | `signer_id` from `WLASL_v0.3.json` is used for signer-held-out folds |
+| ASL Citizen (Microsoft Research, `extract_aslcitizen.py`) | extra word signs (1,000-word experiment) | research use; commercial use needs Microsoft's permission | not in any shipped checkpoint yet; official splits are signer-disjoint |
 
-Checkpoints trained on WLASL inherit its research-only terms: do not use them commercially.
+Checkpoints trained on WLASL or ASL Citizen inherit their research-only terms: do not use them commercially.

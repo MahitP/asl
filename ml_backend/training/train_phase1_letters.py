@@ -32,10 +32,11 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from ml_backend.features.hand_features import (
-    TOTAL_HAND_DIM,
+    hand_dims,
     extract_hand_frame_features,
     extract_hand_sequence_features,
 )
+from ml_backend.device import cpu_state_dict, select_device
 from ml_backend.models.letter_net import TemporalLetterNet
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -45,6 +46,7 @@ OUT_CKPT = CKPT_DIR / "letter_net_best.pt"
 METRICS_JSON = CKPT_DIR / "letter_net_metrics.json"
 
 WINDOW_SIZE = 16
+FEATURE_VERSION = 1  # set by --features; 2 adds the palm-frame dims from hand_features.py
 
 
 def _rotation(roll: float, yaw: float, pitch: float) -> np.ndarray:
@@ -136,7 +138,7 @@ class Phase1SequenceDataset(Dataset):
 
     def _make_static_seq(self, lm: np.ndarray) -> np.ndarray:
         if not self.augment:
-            f = extract_hand_frame_features(lm, prev_landmarks=None)
+            f = extract_hand_frame_features(lm, prev_landmarks=None, feature_version=FEATURE_VERSION)
             return np.repeat(f[None, :], WINDOW_SIZE, axis=0)
 
         lm = random_view(lm, mild=self.mild)
@@ -153,7 +155,7 @@ class Phase1SequenceDataset(Dataset):
         feats = []
         for t in range(WINDOW_SIZE):
             prev = seq_lms[t - 1] if t > 0 else None
-            feats.append(extract_hand_frame_features(seq_lms[t], prev_landmarks=prev))
+            feats.append(extract_hand_frame_features(seq_lms[t], prev_landmarks=prev, feature_version=FEATURE_VERSION))
         return np.stack(feats, axis=0)
 
     def _make_dynamic_seq(self, seq_lms: np.ndarray, label_str: str) -> np.ndarray:
@@ -170,7 +172,8 @@ class Phase1SequenceDataset(Dataset):
             seq_lms += np.random.normal(0.0, 0.002, size=seq_lms.shape).astype(np.float32)
 
         return extract_hand_sequence_features(
-            list(seq_lms), is_left_hand=False, target_len=WINDOW_SIZE, aspect_ratio=1.0
+            list(seq_lms), is_left_hand=False, target_len=WINDOW_SIZE, aspect_ratio=1.0,
+            feature_version=FEATURE_VERSION,
         )
 
 
@@ -232,7 +235,12 @@ def main() -> None:
                         help="full: 3D camera angles, shear, finger noise; mild: the v1 recipe (in-plane rotation, size, mirror)")
     parser.add_argument("--tag", default="",
                         help="if set, write metrics to checkpoints/folds/letters_<tag>.json and leave the live checkpoint alone")
+    parser.add_argument("--features", type=int, choices=[1, 2], default=1,
+                        help="1: 84-dim features; 2: adds 11 palm-frame dims for M/N/S/T, R/U/V, K/P, G/Q")
     args = parser.parse_args()
+    global FEATURE_VERSION
+    FEATURE_VERSION = args.features
+    static_dim, input_dim = hand_dims(FEATURE_VERSION)
     test_pids = set(args.test_participants.split(","))
 
     random.seed(42)
@@ -290,9 +298,9 @@ def main() -> None:
     eval_loader = lambda ds: DataLoader(ds, batch_size=512, shuffle=False, num_workers=2)  # noqa: E731
     test_loader, calib_loader, motion_loader = eval_loader(test_ds), eval_loader(calib_ds), eval_loader(motion_ds)
 
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    device = select_device()
     print(f"Training TemporalLetterNet ({len(labels)} classes) on {device}...")
-    model = TemporalLetterNet(num_classes=len(labels), input_dim=TOTAL_HAND_DIM, hidden_dim=256, dropout=0.20).to(device)
+    model = TemporalLetterNet(num_classes=len(labels), input_dim=input_dim, static_dim=static_dim, hidden_dim=256, dropout=0.20).to(device)
     ema_model = copy.deepcopy(model)
     ema_decay = 0.99
     feat_mean_t = torch.from_numpy(feat_mean).to(device)
@@ -367,10 +375,10 @@ def main() -> None:
         ckpt_path, metrics_path = CKPT_DIR / "folds" / f"letters_{args.tag}.pt", CKPT_DIR / "folds" / f"letters_{args.tag}.json"
     torch.save({
         "labels": labels,
-        "config": {"input_dim": TOTAL_HAND_DIM, "static_dim": 78, "hidden_dim": 256,
+        "config": {"input_dim": input_dim, "static_dim": static_dim, "feature_version": FEATURE_VERSION, "hidden_dim": 256,
                    "window_size": WINDOW_SIZE, "temperature": temperature},
-        "model_state": model.state_dict(),
-        "ema_state": ema_model.state_dict(),
+        "model_state": cpu_state_dict(model),
+        "ema_state": cpu_state_dict(ema_model),
         "feat_mean": feat_mean,
         "feat_std": feat_std,
     }, ckpt_path)

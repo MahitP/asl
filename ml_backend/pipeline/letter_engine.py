@@ -113,7 +113,9 @@ class LetterRecognitionEngine:
             return self._idle(now, "no_hand")
 
         hand = canonicalize_hand_landmarks(landmarks_21x3, is_left_hand=is_left_hand, aspect_ratio=aspect_ratio)
-        self._feats.append(extract_hand_frame_features(hand, prev_landmarks=self._prev_hand))
+        self._feats.append(extract_hand_frame_features(
+            hand, prev_landmarks=self._prev_hand, feature_version=self.model.feature_version
+        ))
         self._prev_hand = hand
         window = list(self._feats)
         window = [window[0]] * (self._feats.maxlen - len(window)) + window

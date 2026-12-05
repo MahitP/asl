@@ -66,12 +66,7 @@ LETTER_CKPT_PATH = CKPT_DIR / "letter_net_best.pt"
 WORD_CKPT_PATH = CKPT_DIR / "word_gcn_best.pt"
 
 
-def select_device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
+from ml_backend.device import select_device  # noqa: E402  (MPS, CUDA/ROCm, DirectML, CPU)
 
 
 class ModelRegistry:
@@ -184,6 +179,11 @@ def _landmarks_dict_to_21x3(hand_lms: Optional[List[Dict[str, float]]]) -> Optio
     return arr
 
 
+UNKNOWN_SIGN_MESSAGE = "I don't know this sign. Try fingerspelling it."
+UNSURE_MAX_CONF = 0.45   # below this top score, a close runner-up means "unsure"
+UNSURE_MIN_MARGIN = 0.10  # minimum gap between the top two words to trust the top one
+
+
 class WordRecognitionSession:
     """Per-WebSocket session for Phase 2 Word + Sentence recognition."""
 
@@ -198,6 +198,10 @@ class WordRecognitionSession:
         self.last_source: str = ""
         self.raw_label: Optional[str] = None
         self.raw_conf: float = 0.0
+        # Unknown-sign feedback: a sign was detected (SignSpotter emitted a segment)
+        # but the word model is not confident which word it is.
+        self.unknown_sign: bool = False
+        self.unknown_count: int = 0
         self.top5: List[Dict[str, Any]] = []
 
     def reset(self) -> None:
@@ -209,6 +213,8 @@ class WordRecognitionSession:
         self.last_source = ""
         self.raw_label = None
         self.raw_conf = 0.0
+        self.unknown_sign = False
+        self.unknown_count = 0
         self.top5 = []
 
     @property
@@ -291,12 +297,20 @@ class WordRecognitionSession:
         self.raw_label = self.top5[0]["label"]
         self.raw_conf = self.top5[0]["confidence"]
 
-        if self.raw_conf >= self.conf_threshold:
+        # Also treat a near-tie between the top two words as "unsure", even when the
+        # top score clears the threshold (e.g. 30% vs 28% is a coin flip).
+        second = self.top5[1]["confidence"] if len(self.top5) > 1 else 0.0
+        ambiguous = self.raw_conf < UNSURE_MAX_CONF and (self.raw_conf - second) < UNSURE_MIN_MARGIN
+
+        if self.raw_conf >= self.conf_threshold and not ambiguous:
+            self.unknown_sign = False
             added = self.gloss_buf.add(self.raw_label, self.raw_conf)
             if added:
                 self.sentence_det.notify_sign_added()
             return "sign_accepted"
-        return "sign_rejected"
+        self.unknown_sign = True
+        self.unknown_count += 1
+        return "sign_unknown"
 
     def _snapshot(self, event: str) -> Dict[str, Any]:
         return {
@@ -308,6 +322,9 @@ class WordRecognitionSession:
             "raw_word": self.raw_label,
             "confidence": self.raw_conf,
             "top5": self.top5,
+            "unknown_sign": self.unknown_sign,
+            "unknown_message": UNKNOWN_SIGN_MESSAGE if self.unknown_sign else "",
+            "unknown_count": self.unknown_count,
             "gloss_tokens": self.gloss_buf.current_gloss,
             "sentences": self.gloss_buf.translations,
             "last_sentence": self.last_sentence,
@@ -482,6 +499,7 @@ async def analyze_video(
                     is_left_hand=False,
                     target_len=registry.letter_model.window_size,
                     aspect_ratio=vid_aspect,
+                    feature_version=getattr(registry.letter_model, "feature_version", 1),
                 )
                 best_l, best_p, top5 = registry.letter_model.predict_sequence(seq_feat)
                 best_u = best_l.upper()
