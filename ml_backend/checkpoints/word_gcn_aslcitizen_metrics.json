@@ -1,0 +1,11 @@
+{
+  "num_classes": 1000,
+  "val_top1_pct": 85.19,
+  "val_top5_pct": 96.13,
+  "test_top1_pct": 78.58,
+  "test_top5_pct": 93.24,
+  "train_clips": 23369,
+  "val_clips": 5605,
+  "test_clips": 17201,
+  "note": "training stopped early after epoch 150 of 160 (best checkpoint)"
+}
